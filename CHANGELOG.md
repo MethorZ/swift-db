@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Proposed as 1.4.0 (additive API, bug fixes for connection loss).
+## [1.4.0] - 2026-11-30
 
 ### Added
 - `TransactionLostException` (extends `ConnectionException`), thrown when the session of an open transaction ends. `isCommitOutcomeUnknown()` is true when it ended during COMMIT or during any statement that can commit (COMMIT, DDL and other implicitly committing statements, CALL, SET, or a failure SwiftDb could not attribute to a statement); "nothing was committed" is only claimed when the failing statement cannot commit.
