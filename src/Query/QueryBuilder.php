@@ -845,10 +845,7 @@ final class QueryBuilder
      */
     public function get(): array
     {
-        $stmt = $this->executeSelect();
-        $result = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        return $result !== false ? $result : [];
+        return $this->executeSelect()->fetchAll(PDO::FETCH_ASSOC);
     }
 
     /**

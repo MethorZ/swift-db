@@ -550,7 +550,7 @@ abstract class AbstractRepository implements RepositoryInterface
 
         $this->logger?->log($sql, $params, microtime(true) - $startTime);
 
-        return $rows !== false ? $rows : [];
+        return $rows;
     }
 
     /**

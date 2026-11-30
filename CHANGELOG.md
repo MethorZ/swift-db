@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-11-30
+
+### Security
+- PHP requirement raised to `~8.4.28 || ~8.5.13 || ~8.6.0`. PHP 8.4.28 and 8.5.13 fix use-after-free bugs that can lead to remote code execution (CVE-2026-129474, CVE-2026-129496), PHP-FPM request smuggling (CVE-2026-129289) and a PHP-FPM local privilege escalation (CVE-2026-129291), among others.
+
+### Added
+- PHP 8.6 support, tested in CI.
+
+### Changed
+- CI runs on PHP 8.4.28, 8.5.13 and 8.6.0; code style and static analysis run on 8.6.0. The integration-test PHP service uses `php:8.6.0-cli-trixie`, and the obsolete `version` key is removed from `docker-compose.yml`.
+
+### Fixed
+- Removed `!== false` checks on `PDOStatement::fetchAll()` results in `QueryBuilder::get()` and `AbstractRepository::fetchAll()`. `fetchAll()` always returns an array since PHP 8.0, and current PHPStan reports the checks as errors.
+
 ## [1.3.0] - 2026-10-22
 
 ### Changed
