@@ -8,6 +8,7 @@ use MethorZ\SwiftDb\Bulk\BulkInsert;
 use MethorZ\SwiftDb\Bulk\BulkUpsert;
 use MethorZ\SwiftDb\Cache\IdentityMap;
 use MethorZ\SwiftDb\Connection\Connection;
+use MethorZ\SwiftDb\Connection\ConnectionErrors;
 use MethorZ\SwiftDb\Entity\EntityInterface;
 use MethorZ\SwiftDb\Exception\DeadlockException;
 use MethorZ\SwiftDb\Exception\DuplicateEntryException;
@@ -489,9 +490,12 @@ abstract class AbstractRepository implements RepositoryInterface
         $startTime = microtime(true);
 
         try {
-            $stmt = $this->connection->getPdo()->prepare($sql);
-            $stmt->execute($params);
-            $affected = $stmt->rowCount();
+            $affected = $this->connection->executeWithoutReconnect(function () use ($sql, $params): int {
+                $stmt = $this->connection->getPdo()->prepare($sql);
+                $stmt->execute($params);
+
+                return $stmt->rowCount();
+            });
         } catch (PDOException $e) {
             if (DeadlockException::isDeadlock($e)) {
                 throw DeadlockException::fromPdoException($e, $sql, $params);
@@ -517,9 +521,12 @@ abstract class AbstractRepository implements RepositoryInterface
         $startTime = microtime(true);
 
         try {
-            $stmt = $this->connection->getPdo()->prepare($sql);
-            $stmt->execute($params);
-            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            $row = $this->connection->executeWithoutReconnect(function () use ($sql, $params): mixed {
+                $stmt = $this->connection->getPdo()->prepare($sql);
+                $stmt->execute($params);
+
+                return $stmt->fetch(PDO::FETCH_ASSOC);
+            });
         } catch (PDOException $e) {
             throw QueryException::executionFailed($sql, $params, $e->getMessage());
         }
@@ -541,9 +548,12 @@ abstract class AbstractRepository implements RepositoryInterface
         $startTime = microtime(true);
 
         try {
-            $stmt = $this->connection->getPdo()->prepare($sql);
-            $stmt->execute($params);
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $rows = $this->connection->executeWithoutReconnect(function () use ($sql, $params): array {
+                $stmt = $this->connection->getPdo()->prepare($sql);
+                $stmt->execute($params);
+
+                return $stmt->fetchAll(PDO::FETCH_ASSOC);
+            });
         } catch (PDOException $e) {
             throw QueryException::executionFailed($sql, $params, $e->getMessage());
         }
@@ -556,6 +566,12 @@ abstract class AbstractRepository implements RepositoryInterface
     /**
      * Execute with deadlock retry
      *
+     * Retries when the operation owns the whole transaction (no transaction open when it starts), e.g. a
+     * transaction() call or a single autocommit statement. Inside an open transaction a deadlock (or a lock wait
+     * timeout under innodb_rollback_on_timeout) has rolled the whole transaction back: repeating one statement would
+     * run it in autocommit, so the DeadlockException is rethrown and the connection refuses further statements until
+     * rollback(). A lock wait timeout that only rolled back the statement is still retried.
+     *
      * @template TResult
      *
      * @param callable(): TResult $operation
@@ -565,6 +581,7 @@ abstract class AbstractRepository implements RepositoryInterface
     protected function executeWithDeadlockRetry(callable $operation): mixed
     {
         $attempts = 0;
+        $insideTransaction = $this->connection->inTransaction();
 
         while (true) {
             try {
@@ -575,10 +592,24 @@ abstract class AbstractRepository implements RepositoryInterface
                     throw $e;
                 }
 
+                if ($insideTransaction && ($this->connection->isTransactionLost() || self::isDeadlockError($e))) {
+                    throw $e;
+                }
+
                 // Exponential backoff with jitter
                 usleep(random_int(10000, 100000) * $attempts);
             }
         }
+    }
+
+    /**
+     * The DeadlockException comes from a deadlock (1213), which always rolls the whole InnoDB transaction back
+     */
+    private static function isDeadlockError(DeadlockException $e): bool
+    {
+        $previous = $e->getPrevious();
+
+        return $previous instanceof PDOException && ConnectionErrors::rollsBackWholeTransaction($previous);
     }
 
     /**

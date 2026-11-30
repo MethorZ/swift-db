@@ -33,4 +33,18 @@ final class TestProductRepository extends AbstractRepository
     {
         return $this->hydrateEntity($row);
     }
+
+    /**
+     * Expose the deadlock retry for testing
+     *
+     * @template TResult
+     *
+     * @param callable(): TResult $operation
+     *
+     * @return TResult
+     */
+    public function exposeExecuteWithDeadlockRetry(callable $operation): mixed
+    {
+        return $this->executeWithDeadlockRetry($operation);
+    }
 }

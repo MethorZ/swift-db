@@ -10,6 +10,7 @@ use MethorZ\SwiftDb\Entity\EntityInterface;
 use MethorZ\SwiftDb\Exception\QueryException;
 use MethorZ\SwiftDb\Query\QueryLogger;
 use PDOException;
+use Throwable;
 
 /**
  * High-performance bulk insert with batching support
@@ -39,6 +40,11 @@ class BulkInsert
     protected int $totalAffected = 0;
 
     protected bool $ignoreErrors = false;
+
+    /**
+     * Transaction the pending rows were added in (see transactionContext()); null while nothing is pending
+     */
+    private ?string $pendingContext = null;
 
     public function __construct(
         protected readonly Connection $connection,
@@ -79,6 +85,10 @@ class BulkInsert
         foreach ($this->columns as $column) {
             $value = $row[$column] ?? null;
             $values[] = $this->convertValue($value);
+        }
+
+        if ($this->pendingCount === 0) {
+            $this->pendingContext = $this->transactionContext();
         }
 
         // Build placeholders
@@ -168,8 +178,12 @@ class BulkInsert
 
         try {
             $stmt = $this->connection->prepare($sql);
-            $stmt->execute($params);
-            $affected = $stmt->rowCount();
+            // A batch whose reply was lost may already be applied: never repeated
+            $affected = $this->connection->executeWithoutReconnect(static function () use ($stmt, $params): int {
+                $stmt->execute($params);
+
+                return $stmt->rowCount();
+            });
         } catch (PDOException $e) {
             throw QueryException::executionFailed($sql, $params, $e->getMessage());
         }
@@ -187,6 +201,7 @@ class BulkInsert
         $this->valueSets = [];
         $this->params = [];
         $this->pendingCount = 0;
+        $this->pendingContext = null;
     }
 
     /**
@@ -214,12 +229,48 @@ class BulkInsert
     }
 
     /**
-     * Destructor - ensure all rows are flushed
+     * Destructor - a best-effort flush of rows that were never flushed; call flush() explicitly
+     *
+     * Pending rows are only written in the transaction context they were added in. After a rollback, a commit or a
+     * transaction loss (or when a transaction was begun since) they are discarded: writing them now would autocommit
+     * them outside their transaction. The destructor never throws (it often runs while another exception unwinds
+     * the stack, which it must not replace); a failed flush discards the rows and is written to the error log.
      */
     public function __destruct()
     {
-        if ($this->pendingCount > 0) {
-            $this->flush();
+        if ($this->pendingCount === 0) {
+            return;
         }
+
+        if ($this->connection->isTransactionLost() || $this->pendingContext !== $this->transactionContext()) {
+            $this->reset();
+
+            return;
+        }
+
+        try {
+            $this->flush();
+        } catch (Throwable $e) {
+            $discarded = $this->pendingCount;
+            $this->reset();
+            error_log(sprintf(
+                'SwiftDb BulkInsert: %d pending row(s) for `%s` could not be written when the object was destroyed '
+                . 'and were discarded (%s: %s). Call flush() explicitly.',
+                $discarded,
+                $this->table,
+                $e::class,
+                $e->getMessage(),
+            ));
+        }
+    }
+
+    /**
+     * Identifies the transaction rows are added in: none, or the transaction serial of the connection
+     */
+    private function transactionContext(): string
+    {
+        return $this->connection->inTransaction()
+            ? 'transaction:' . $this->connection->getTransactionSerial()
+            : 'autocommit';
     }
 }

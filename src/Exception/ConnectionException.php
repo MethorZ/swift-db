@@ -7,7 +7,7 @@ namespace MethorZ\SwiftDb\Exception;
 /**
  * Exception thrown when database connection fails
  */
-final class ConnectionException extends DatabaseException
+class ConnectionException extends DatabaseException
 {
     public static function failedToConnect(string $dsn, string $reason): self
     {

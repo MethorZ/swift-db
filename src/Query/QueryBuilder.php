@@ -1151,8 +1151,12 @@ final class QueryBuilder
 
         $startTime = microtime(true);
 
-        $stmt = $this->connection->getPdo()->prepare($sql);
-        $stmt->execute($this->bindings);
+        $stmt = $this->connection->executeWithoutReconnect(function () use ($sql): PDOStatement {
+            $stmt = $this->connection->getPdo()->prepare($sql);
+            $stmt->execute($this->bindings);
+
+            return $stmt;
+        });
 
         $this->logQuery($sql, $this->bindings, microtime(true) - $startTime);
 
@@ -1166,12 +1170,16 @@ final class QueryBuilder
     {
         $startTime = microtime(true);
 
-        $stmt = $this->connection->getPdo()->prepare($sql);
-        $stmt->execute($this->bindings);
+        $affected = $this->connection->executeWithoutReconnect(function () use ($sql): int {
+            $stmt = $this->connection->getPdo()->prepare($sql);
+            $stmt->execute($this->bindings);
+
+            return $stmt->rowCount();
+        });
 
         $this->logQuery($sql, $this->bindings, microtime(true) - $startTime);
 
-        return $stmt->rowCount();
+        return $affected;
     }
 
     /**

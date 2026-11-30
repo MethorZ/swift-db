@@ -256,6 +256,45 @@ $repository->transaction(function () use ($repository, $product1, $product2) {
 });
 ```
 
+#### Connection loss inside a transaction
+
+The server rolls back an uncommitted transaction (and drops session state such as `GET_LOCK` locks) when its session ends. SwiftDb therefore never reconnects or repeats a statement inside a transaction, whether it was begun through `Connection`, directly on `getPdo()`, with `START TRANSACTION`, or implied by autocommit switched off:
+
+- The statement throws `TransactionLostException` (a `ConnectionException`) and is not repeated.
+- Every further statement is refused with `TransactionLostException`: on `Connection`, on the PDO returned by `getPdo()` and on statements prepared earlier, as well as `beginTransaction()` and `commit()`. A ROLLBACK (`rollback()`, `rollBack()` on the PDO, a `ROLLBACK` statement) or `acknowledgeTransactionLoss()` clears it, so nothing can autocommit on a new session.
+- `rollback()` after a loss returns `true`, so the usual `catch { rollback(); throw; }` keeps the original exception.
+- `isCommitOutcomeUnknown() === true` means the transaction may or may not be committed, so check the data before repeating the work. That is the case when the session ended during COMMIT or during any statement that can commit (a `COMMIT` statement, DDL and other implicitly committing statements, `CALL`, `SET`, or a failure SwiftDb could not attribute to a statement). "Nothing was committed" is only claimed when the failing statement cannot commit (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, ...).
+
+The same applies when the server itself rolls the transaction back on a live session: a deadlock (`1213`) always does, a lock wait timeout (`1205`) does when the server runs with `innodb_rollback_on_timeout=ON`. Lock table full (`1206`) is handled the same way. The original error (`DeadlockException` from repositories, the `PDOException` everywhere else) reaches the caller unretried, further statements and `commit()` are refused until a ROLLBACK, and that ROLLBACK keeps the live session. Deadlock retries therefore belong around the whole unit of work:
+
+```php
+// Retried as a whole: the retry starts outside the transaction
+$this->executeWithDeadlockRetry(fn () => $this->transaction(function () { /* ... */ }));
+```
+
+Outside a transaction, clear reads still reconnect and retry. Any other statement (writes through `execute()`, `query()` or the fetch methods, bulk batches, lock functions) is only resent when SwiftDb knows it never ran (its prepare lost the connection); a statement whose reply was lost is reported, not repeated.
+
+Known limits:
+
+- Statements prepared on the PDO are guarded through its statement class. If your configuration sets its own `PDO::ATTR_STATEMENT_CLASS` or uses `PDO::ATTR_PERSISTENT` (PDO refuses a statement class on persistent connections), statements executed outside SwiftDb are not checked as they fail; wrap them in `executeWithoutReconnect()`.
+- Outside a transaction, `query()`, `fetchOne()` and `fetchAll()` repeat a statement after a lost reply only when it clearly only reads (`SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `TABLE`, `VALUES`, without `INTO`, `ANALYZE` or `GET_LOCK`/`RELEASE_LOCK`/`RELEASE_ALL_LOCKS`), or when it never ran because its prepare failed. Anything else is sent once. A stored function called from a `SELECT` that writes cannot be detected; send such statements through `execute()`.
+- `BulkInsert` writes pending rows on destruction only in the transaction they were added in, and never throws there; call `flush()` explicitly.
+- Outside a transaction, MySQL 8.0.24+ closes idle sessions with error `4031` ("disconnected by the server because of inactivity", see `wait_timeout`). This error is not a reconnect trigger: the statement throws instead of reconnecting. Inside a transaction it counts as a lost transaction.
+
+Code that relies on session state can detect a replaced session with the session generation:
+
+```php
+$connection->fetchOne('SELECT GET_LOCK(?, 10) AS acquired', [$name]);
+$lockSession = $connection->getSessionGeneration();
+
+// ... work ...
+
+if ($connection->getSessionGeneration() !== $lockSession) {
+    throw new RuntimeException('The lock was lost with its session');
+}
+$connection->commit();
+```
+
 ### Optimistic Locking
 
 ```php
@@ -673,7 +712,7 @@ Paginated result set implementing `Countable` and `IteratorAggregate`.
 
 ### Connection
 
-Database connection wrapper with lazy initialization and automatic reconnection.
+Database connection wrapper with lazy initialization and automatic reconnection outside transactions (see [Connection loss inside a transaction](#connection-loss-inside-a-transaction)).
 
 | Method | Description |
 |--------|-------------|
@@ -688,7 +727,12 @@ Database connection wrapper with lazy initialization and automatic reconnection.
 | `rollback(): bool` | Rollback transaction |
 | `inTransaction(): bool` | Check if in transaction |
 | `lastInsertId(?string $name): string\|false` | Get last insert ID |
-| `executeWithReconnect(callable $op): mixed` | Run operation with auto-reconnect |
+| `executeWithReconnect(callable $op): mixed` | Run operation with auto-reconnect (never inside a transaction) |
+| `executeWithoutReconnect(callable $op): mixed` | Run operation without reconnect, with transaction-loss detection |
+| `getSessionGeneration(): int` | Changes when a session opens and as soon as it is seen to end |
+| `getTransactionSerial(): int` | Changes at every transaction boundary SwiftDb sees |
+| `isTransactionLost(): bool` | Check whether a lost transaction awaits `rollback()` |
+| `acknowledgeTransactionLoss(): void` | Accept a transaction loss without `rollback()` |
 | `isConnected(): bool` | Check if connected |
 | `connect(): void` | Establish connection |
 | `disconnect(): void` | Close connection |
