@@ -61,6 +61,8 @@ final class ClientCharsetIntegrationTest extends IntegrationTestCase
         ];
         yield 'multi-statement behind a statement without result' => ['pdo-exec', 'DO 1; SET NAMES gbk'];
         yield 'multi-statement behind a quoted semicolon' => ['pdo-exec', "DO 'a;b'; SET NAMES gbk"];
+        yield 'multi-statement behind -- and a control character' => ['pdo-exec', "DO 1 --\x01'\n; SET NAMES gbk"];
+        yield 'multi-statement behind -- and a delete character' => ['pdo-exec', "DO 1 --\x7F'\n; SET NAMES gbk"];
 
         yield 'server-side prepared statement' => [
             'pdo-exec-sequence',
@@ -207,6 +209,69 @@ final class ClientCharsetIntegrationTest extends IntegrationTestCase
         } finally {
             $this->connection->execute('SET NAMES utf8mb4');
         }
+    }
+
+    /**
+     * A literal with a backslash before a quote is one statement or several depending on the SQL mode: the check of
+     * such an ordinary statement waits until before the next statement, so lastInsertId() describes the INSERT
+     */
+    public function testUnclearLiteralKeepsLastInsertId(): void
+    {
+        $pdo = $this->connection->getPdo();
+        $pdo->exec('CREATE TEMPORARY TABLE swiftdb_cs_literal (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(40))');
+
+        try {
+            $pdo->exec("INSERT INTO swiftdb_cs_literal (v) VALUES ('C:\\\\x; y')");
+            $this->assertSame('1', $pdo->lastInsertId());
+
+            $quoted = $pdo->quote("it's; fine");
+            $this->assertIsString($quoted);
+            $pdo->exec('INSERT INTO swiftdb_cs_literal (v) VALUES (' . $quoted . ')');
+            $this->assertSame('2', $pdo->lastInsertId());
+
+            $this->assertSame(
+                [['C:\\x; y'], ["it's; fine"]],
+                $this->connection->query('SELECT v FROM swiftdb_cs_literal ORDER BY id')->fetchAll(PDO::FETCH_NUM),
+            );
+        } finally {
+            $pdo->exec('DROP TEMPORARY TABLE swiftdb_cs_literal');
+        }
+    }
+
+    /**
+     * Read with backslash escapes this is one statement; with NO_BACKSLASH_ESCAPES the literal 'a\' ends at its
+     * second quote and SET NAMES runs. The waiting check refuses the switch before the next statement.
+     */
+    public function testSwitchBehindAnUnclearLiteralIsRefusedBeforeTheNextStatement(): void
+    {
+        $connection = new Connection($this->config(';charset=utf8mb4'), 'no-backslash-escapes');
+        $connection->execute("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'");
+
+        $this->assertRefused(static function () use ($connection): void {
+            $connection->getPdo()->exec("DO 'a\\'; SET NAMES gbk; DO '1'");
+            $connection->query('SELECT 1');
+        }, 'gbk');
+
+        $this->assertSame('utf8mb4', $this->clientCharset($connection));
+    }
+
+    /**
+     * PDO::NULL_TO_STRING turns a results character set of NULL into '': the session stays usable, and a refused
+     * switch restores NULL
+     */
+    public function testResultsCharsetNullWithNullToString(): void
+    {
+        $connection = new Connection(
+            $this->config(';charset=utf8mb4', [PDO::ATTR_ORACLE_NULLS => PDO::NULL_TO_STRING]),
+            'null-to-string',
+        );
+        $connection->execute('SET character_set_results = NULL');
+        $this->assertEquals(1, $connection->query('SELECT 1')->fetchColumn());
+
+        $this->assertRefused(static fn () => $connection->execute('SET NAMES gbk'), 'gbk');
+
+        $this->assertEquals(1, $connection->query('SELECT @@character_set_results IS NULL')->fetchColumn());
+        $this->assertSame('utf8mb4', $this->clientCharset($connection));
     }
 
     /**

@@ -47,4 +47,51 @@ final class SqlInspectorTest extends TestCase
     {
         self::assertSame($retryable, SqlInspector::isRetryableRead($sql));
     }
+
+    /**
+     * The server ends a -- comment's start at whitespace or any control character
+     *
+     * @return iterable<string, array{string, string|null}>
+     */
+    public static function leadingComments(): iterable
+    {
+        yield 'space after --' => ["-- x\nSET NAMES gbk", 'SET'];
+        yield 'control character after --' => ["--\x01'\nSET NAMES gbk", 'SET'];
+        yield 'delete character after --' => ["--\x7f\nselect 1", 'SELECT'];
+        yield 'hash comment' => ["#x\nDO 1", 'DO'];
+        yield 'letter after -- is no comment' => ["--x\nSELECT 1", null];
+        yield 'byte 0x80 or above after -- depends on the character set' => ["--\xA0\nSELECT 1", null];
+        yield 'NUL byte inside the comment' => ["-- x\0SET NAMES gbk\nSELECT 1", null];
+        yield 'comment without a statement after it' => ['--', null];
+    }
+
+    #[DataProvider('leadingComments')]
+    public function testVerbAfterLeadingComments(string $sql, ?string $verb): void
+    {
+        self::assertSame($verb, SqlInspector::verb($sql));
+    }
+
+    /**
+     * @return iterable<string, array{string, int, bool|null}>
+     */
+    public static function lineComments(): iterable
+    {
+        yield 'hash' => ['SELECT 1 # x', 9, true];
+        yield 'double dash and space' => ['SELECT 1 -- x', 9, true];
+        yield 'double dash and tab' => ["SELECT 1 --\tx", 9, true];
+        yield 'double dash and control character' => ["SELECT 1 --\x01x", 9, true];
+        yield 'double dash and delete character' => ["SELECT 1 --\x7Fx", 9, true];
+        yield 'double dash at the end' => ['SELECT 1 --', 9, true];
+        yield 'double dash and letter' => ['SELECT 1 --x', 9, false];
+        yield 'minus minus one' => ['SELECT 1--1', 8, false];
+        yield 'double dash and byte 0x80' => ["SELECT 1 --\x80", 9, null];
+        yield 'double dash and byte 0xA0' => ["SELECT 1 --\xA0x", 9, null];
+        yield 'no comment' => ['SELECT 1', 7, false];
+    }
+
+    #[DataProvider('lineComments')]
+    public function testLineCommentAt(string $sql, int $offset, ?bool $comment): void
+    {
+        self::assertSame($comment, SqlInspector::lineCommentAt($sql, $offset));
+    }
 }

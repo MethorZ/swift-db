@@ -118,6 +118,36 @@ final class SqlInspector
     }
 
     /**
+     * Whether a comment to the end of the line starts at $offset, as the server reads it
+     *
+     * True for # and for -- followed by whitespace, a control character (0x00 to 0x1F, 0x7F) or the end of the text;
+     * null for -- followed by a byte of 0x80 or above, which is a comment in some client character sets and SQL in
+     * others; false otherwise.
+     */
+    public static function lineCommentAt(string $sql, int $offset): ?bool
+    {
+        if (substr($sql, $offset, 1) === '#') {
+            return true;
+        }
+
+        if (substr($sql, $offset, 2) !== '--') {
+            return false;
+        }
+
+        if (!isset($sql[$offset + 2])) {
+            return true;
+        }
+
+        $next = ord($sql[$offset + 2]);
+
+        if ($next <= 0x20 || $next === 0x7F) {
+            return true;
+        }
+
+        return $next >= 0x80 ? null : false;
+    }
+
+    /**
      * The statement without leading whitespace, comments and parentheses; null when it cannot be read safely
      */
     private static function body(?string $sql): ?string
@@ -148,10 +178,18 @@ final class SqlInspector
                 continue;
             }
 
-            if (str_starts_with($rest, '#') || preg_match('/^--(\s|$)/', $rest) === 1) {
+            $lineComment = self::lineCommentAt($rest, 0);
+
+            if ($lineComment === null) {
+                // A comment or SQL, depending on the client character set
+                return null;
+            }
+
+            if ($lineComment) {
                 $end = strpos($rest, "\n");
 
-                if ($end === false) {
+                if ($end === false || str_contains(substr($rest, 0, $end), "\0")) {
+                    // No statement after it, or a NUL byte whose reading by the server is not relied on
                     return null;
                 }
 

@@ -300,7 +300,9 @@ final class GuardedPdo extends PDO
      *
      * A statement that may have switched the client character set is verified right away when it left no result
      * set open, otherwise before the next statement. A query() or statement with several statements may have
-     * further results the caller has not read yet, so it is verified before the next statement.
+     * further results the caller has not read yet, so it is verified before the next statement. So is an ordinary
+     * statement whose text is one statement or several depending on how the session reads it
+     * (ClientCharset::checkCanWait()), so that its lastInsertId() stays intact.
      *
      * @internal
      *
@@ -314,7 +316,7 @@ final class GuardedPdo extends PDO
 
         $this->charsetPending = true;
 
-        if ($noOpenResult) {
+        if ($noOpenResult && !ClientCharset::checkCanWait($sql)) {
             $this->verifyClientCharset(true);
         }
     }
@@ -423,6 +425,12 @@ final class GuardedPdo extends PDO
         }
 
         [$client, $results, $collation] = $row;
+
+        if ($results === '') {
+            // PDO::ATTR_ORACLE_NULLS = PDO::NULL_TO_STRING reads NULL (no conversion of results) as ''; no
+            // character set has an empty name
+            $results = null;
+        }
 
         // Restored verbatim into a SET statement: only plain names are accepted
         foreach ([$client, $results ?? 'NULL', $collation] as $name) {

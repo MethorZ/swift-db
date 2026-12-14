@@ -169,6 +169,42 @@ final class BulkOperationsIntegrationTest extends IntegrationTestCase
         $this->assertEquals($originalStock + 10, $updated->stock);
     }
 
+    /**
+     * Bulk statements are ordinary INSERTs, so the client charset check must not run after them and
+     * lastInsertId() still reports the first row the statement inserted.
+     */
+    public function testBulkInsertAndUpsertKeepLastInsertId(): void
+    {
+        $insert = $this->repository->bulkInsert();
+
+        for ($i = 1; $i <= 3; $i++) {
+            $product = $this->repository->create();
+            $product->name = "Id Product {$i}";
+            $product->price = 1.0;
+            $product->stock = 1;
+            $product->touchTimestamps();
+            $product->generateUuid();
+            $insert->add($product);
+        }
+
+        $insert->flush();
+
+        // setUp() truncates the table, so the first row of this statement has id 1.
+        $this->assertSame('1', $this->connection->lastInsertId());
+
+        $upsert = $this->repository->bulkUpsert()->onDuplicateKeyUpdate(['product_stock']);
+        $new = $this->repository->create();
+        $new->name = 'Upserted Product';
+        $new->price = 2.0;
+        $new->stock = 2;
+        $new->touchTimestamps();
+        $new->generateUuid();
+        $upsert->add($new);
+        $upsert->flush();
+
+        $this->assertSame('4', $this->connection->lastInsertId());
+    }
+
     public function testBulkInsertWithEntity(): void
     {
         $bulk = $this->repository->bulkInsert();

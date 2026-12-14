@@ -124,11 +124,15 @@ Since 2.0.1 it also checks the character set the session really runs with:
   every statement that does not start with a keyword known to be harmless, every statement with an executable
   comment (`/*! ... */`) anywhere and every string with several statements is checked, so a spelling nobody
   listed (`SET CHAR SET`, `SET /*!50000NAMES gbk */`, a user variable, comments between tokens) is checked too.
+  Statements are split as the server does in every SQL mode (with and without `NO_BACKSLASH_ESCAPES` and
+  `ANSI_QUOTES`; `--` followed by whitespace or any control character starts a comment). Text whose split depends
+  on the session (the SQL mode, `--` followed by a byte of 0x80 or above, a NUL byte) counts as several statements.
   `CALL` is not checked: the server restores the client character set when a stored procedure returns, also
   after `SET NAMES` or a prepared statement inside it (covered by the integration tests).
 - A switch to one of these character sets is undone (the client and results character set and the connection
   collation seen last are restored), and `ConnectionException` is thrown at once, or before the next statement
-  when the statement left a result set open or may have further results. The statement itself has run; only the
+  when the statement left a result set open, may have further results, or is an ordinary statement whose split
+  depends on the SQL mode (so its `lastInsertId()` stays intact). The statement itself has run; only the
   switch is undone. If the previous character set cannot be restored, the session is retired: the `Connection`
   opens a new session for its next statement, an open transaction counts as lost, and the old `PDO` and its
   statements throw `ConnectionException` for every further statement.

@@ -71,6 +71,18 @@ final class ClientCharsetTest extends TestCase
         yield 'multi statement without space' => ['DO 1;SET NAMES gbk', true];
         yield 'multi statement after a quoted semicolon' => ["SELECT 'a;b'; SET NAMES gbk", true];
         yield 'multi statement after a backslash literal' => ["SELECT 'a\\'; SET NAMES gbk; -- '", true];
+        yield 'multi statement after an ANSI_QUOTES identifier with a backslash' => [
+            'SELECT "a\\"; SET NAMES gbk; -- "',
+            true,
+        ];
+        yield 'multi statement after -- and a control character' => [
+            "UPDATE a SET v = v --\x01'\n WHERE 0; SET NAMES gbk",
+            true,
+        ];
+        yield 'multi statement after -- and a delete character' => ["DO 1 --\x7F'\n; SET NAMES gbk", true];
+        yield 'multi statement after -- and a byte 0x80 or above' => ["DO 1 --\xA0'\n; SET NAMES gbk", true];
+        yield 'multi statement after a NUL byte in a comment' => ["SELECT 1 -- \0; SET NAMES gbk", true];
+        yield 'multi statement inside an executable comment' => ['SELECT 1; /*!50000 SET NAMES gbk */', true];
         // Ordinary statements are not, also when they mention character sets
         yield 'null' => [null, false];
         yield 'select' => ['SELECT `product_name` FROM `product` WHERE `product_id` = ?', false];
@@ -81,6 +93,8 @@ final class ClientCharsetTest extends TestCase
         yield 'semicolon in a double quoted string' => ['SELECT "a;b"', false];
         yield 'semicolon in a comment' => ['SELECT 1 /* a; b */', false];
         yield 'semicolon in a line comment' => ["SELECT 1 -- a; b\n", false];
+        yield 'semicolon in a comment after -- and a control character' => ["SELECT 1 --\x01; SET NAMES gbk", false];
+        yield 'escaped backslash and semicolon in a literal' => ["INSERT INTO t (c) VALUES ('C:\\\\x; y')", false];
         yield 'trailing semicolon' => ['DELETE FROM t WHERE id = 1;', false];
         yield 'trailing semicolon and comment' => ['DELETE FROM t; -- done', false];
         yield 'backslash literal without semicolon' => ["SELECT 'a\\'b'", false];
@@ -111,11 +125,42 @@ final class ClientCharsetTest extends TestCase
         yield 'two statements' => ['SET NAMES utf8mb4; SELECT 1', true];
         yield 'semicolon in a literal' => ["SELECT ';x'", false];
         yield 'semicolon after a literal with a backslash' => ["SELECT 'a\\'; SELECT 2", true];
+        yield 'escaped backslash in a literal' => ["SELECT 'C:\\\\x; y'", false];
+        yield 'escaped quote and semicolon in a literal' => ["SELECT 'it\\'s; fine'", true];
+        yield 'doubled quote and semicolon in a literal' => ["SELECT 'it''s; fine'", false];
+        yield 'trailing semicolon after a backslash literal' => ["SELECT 'a\\\\b';", false];
     }
 
     #[DataProvider('statementLists')]
     public function testHasMultipleStatements(string $sql, bool $multiple): void
     {
         $this->assertSame($multiple, ClientCharset::hasMultipleStatements($sql));
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function waitingChecks(): iterable
+    {
+        // Ordinary statements that are one statement or several depending on the session's SQL mode
+        yield 'insert with PDO::quote() of a quote and a semicolon' => [
+            "INSERT INTO t (c) VALUES ('it\\'s; fine')",
+            true,
+        ];
+        yield 'select hiding a switch from one SQL mode' => ["SELECT 'a\\'; SET NAMES gbk; -- '", true];
+        yield 'do with -- and a byte 0x80 or above' => ["DO 1 --\xA0'\n; SET NAMES gbk", true];
+        // Checked right after the statement
+        yield 'clear multi statement' => ['DO 1; SET NAMES gbk', false];
+        yield 'set with an unclear literal' => ["SET @x = 'it\\'s; fine'", false];
+        yield 'executable comment with an unclear literal' => ["SELECT /*!50000 'a\\'; */ 1", false];
+        yield 'unknown statement with an unclear literal' => ["HANDLER t READ 'a\\'; x'", false];
+        // Not checked at all
+        yield 'one statement' => ["INSERT INTO t (c) VALUES ('C:\\\\x; y')", false];
+    }
+
+    #[DataProvider('waitingChecks')]
+    public function testCheckCanWait(string $sql, bool $canWait): void
+    {
+        $this->assertSame($canWait, ClientCharset::checkCanWait($sql));
     }
 }

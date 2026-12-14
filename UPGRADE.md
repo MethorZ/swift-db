@@ -12,11 +12,16 @@ character set except `big5`, `cp932`, `gb18030`, `gbk` and `sjis`, apart from th
   (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `WITH`, `VALUES`, `TABLE`, `DO`, `SHOW`, `DESCRIBE`,
   `EXPLAIN`, `CALL`, transaction statements, DDL and a few maintenance statements), a statement with an
   executable comment (`/*! ... */`) anywhere, and a string with several statements (a `;` outside quotes and
-  comments followed by more SQL). It runs before the next statement instead if the statement left a result set
-  open, may have further results, or was prepared with your own statement class or on a persistent connection.
+  comments followed by more SQL, in any SQL mode). It runs before the next statement instead if the statement
+  left a result set open, may have further results, or was prepared with your own statement class or on a
+  persistent connection. It also waits for an ordinary statement that is one statement in one SQL mode and several
+  in another: a quoted string with a backslash before a quote and a `;` after it, as `PDO::quote("it's; x")`
+  writes.
 - Ordinary `SELECT`, `INSERT`, `UPDATE`, `DELETE` and the other listed statements trigger no extra query, also when
-  a table, column or literal is called `names` or `charset`. After a checked statement, `lastInsertId()`,
-  `ROW_COUNT()`, `FOUND_ROWS()` and `SHOW WARNINGS` describe the check query, so read them after a plain
+  a table, column or literal is called `names` or `charset`, or a literal holds a `;`. After a statement checked at
+  once, `lastInsertId()`, `ROW_COUNT()`, `FOUND_ROWS()` and `SHOW WARNINGS` describe the check query. When the
+  check waits, `lastInsertId()` and `rowCount()` still describe the statement, but `ROW_COUNT()`, `FOUND_ROWS()`
+  and `SHOW WARNINGS` in the next statement describe the check query. Read them after a plain
   `INSERT`/`UPDATE`/`SELECT`, not after a `SET` or a multi-statement string.
 
 Behaviour changes:
