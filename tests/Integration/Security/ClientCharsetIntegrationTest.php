@@ -6,86 +6,24 @@ namespace MethorZ\SwiftDb\Tests\Integration\Security;
 
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Connection\ConnectionConfig;
-use MethorZ\SwiftDb\Connection\ConnectionManager;
 use MethorZ\SwiftDb\Connection\GuardedStatement;
 use MethorZ\SwiftDb\Exception\ConnectionException;
-use MethorZ\SwiftDb\Query\QueryBuilder;
 use MethorZ\SwiftDb\Tests\Integration\IntegrationTestCase;
 use PDO;
 use PDOException;
 use PDOStatement;
 use PHPUnit\Framework\Attributes\DataProvider;
-use Throwable;
 
 /**
- * No session runs with a client character set in which a multi-byte character can swallow the backtick that
- * closes a quoted identifier (big5, cp932, gb18030, gbk, sjis), wherever that character set comes from
+ * A statement that switches the session to a client character set in which a multi-byte character can swallow the
+ * backtick that closes a quoted identifier (big5, cp932, gb18030, gbk, sjis) is undone and refused, however it is
+ * spelled; ordinary statements run without any extra query
  *
- * The server-default cases depend on how the server is configured: against a server whose default character set is
- * one of these, the connection must be refused; against any other server it must work unchanged.
+ * The check of the session's character set when it opens is in ClientCharsetSessionIntegrationTest.
  */
 final class ClientCharsetIntegrationTest extends IntegrationTestCase
 {
-    private const UNSAFE = ['big5', 'cp932', 'gb18030', 'gbk', 'sjis'];
-
-    /**
-     * "中" is E4 B8 AD in UTF-8; read as gbk, big5, cp932 or sjis, AD and the next backtick form one character
-     */
-    private const PAYLOAD = '`中`` DESC#`';
-
-    /**
-     * @return iterable<string, array{string}>
-     */
-    public static function dsnCharsets(): iterable
-    {
-        yield 'no charset in the DSN (server default)' => [''];
-        yield 'charset=utf8mb4 in the DSN' => [';charset=utf8mb4'];
-    }
-
-    #[DataProvider('dsnCharsets')]
-    public function testSessionCharsetDecidesWhetherTheConnectionIsUsable(string $dsnSuffix): void
-    {
-        $actual = $this->plainSessionCharset($dsnSuffix);
-        $connection = new Connection($this->config($dsnSuffix), 'server-default');
-
-        if (!in_array($actual, self::UNSAFE, true)) {
-            $this->assertSame($actual, $this->clientCharset($connection));
-            $this->assertPayloadStaysOneIdentifier($connection);
-
-            return;
-        }
-
-        $this->assertRefused(static fn () => $connection->query('SELECT 1'), $actual);
-        $this->assertRefused(static fn () => $connection->getPdo(), $actual);
-        $this->assertRefused(static fn () => (new QueryBuilder($connection))->table('product')
-            ->orderBy(self::PAYLOAD)->get(), $actual);
-        $this->assertRefused(static fn () => $connection->reconnect(), $actual);
-        $this->assertFalse($connection->isConnected());
-    }
-
-    #[DataProvider('dsnCharsets')]
-    public function testReadReplicaWithUnsafeSessionCharsetIsRefused(string $dsnSuffix): void
-    {
-        $actual = $this->plainSessionCharset($dsnSuffix);
-        $manager = new ConnectionManager([
-            'default' => 'primary',
-            'read_from' => 'replica',
-            'connections' => [
-                'primary' => $this->configArray(';charset=utf8mb4'),
-                'replica' => $this->configArray($dsnSuffix),
-            ],
-        ]);
-
-        $this->assertSame('utf8mb4', $this->clientCharset($manager->getWriteConnection()));
-
-        if (!in_array($actual, self::UNSAFE, true)) {
-            $this->assertSame($actual, $this->clientCharset($manager->getReadConnection()));
-
-            return;
-        }
-
-        $this->assertRefused(static fn () => $manager->getReadConnection()->fetchAll('SELECT 1'), $actual);
-    }
+    use ClientCharsetAssertions;
 
     /**
      * @return iterable<string, array{string, string}>
@@ -104,7 +42,25 @@ final class ClientCharsetIntegrationTest extends IntegrationTestCase
                 "SET @@character_set_client = {$charset}",
             ];
             yield "executable comment SET NAMES {$charset}" => ['pdo-exec', "/*!40101 SET NAMES {$charset} */"];
+            yield "SET CHAR SET {$charset}" => ['connection-execute', "SET CHAR SET {$charset}"];
+            yield "versioned comment SET /*!50000NAMES {$charset} */" => [
+                'connection-execute',
+                "SET /*!50000NAMES {$charset} */",
+            ];
         }
+
+        yield 'comments between tokens' => ['pdo-exec', 'SET/**/NAMES/**/gbk'];
+        yield 'lower case over lines after comments' => ['pdo-exec', "/* x */ -- y\nset\nnames\ngbk"];
+        yield 'SET @@session.character_set_client' => [
+            'connection-execute',
+            "SET @@session.character_set_client = 'gbk'",
+        ];
+        yield 'character_set_client from a user variable' => [
+            'pdo-exec-sequence',
+            "SET @swiftdb_cs = 'gbk'; SET character_set_client = @swiftdb_cs",
+        ];
+        yield 'multi-statement behind a statement without result' => ['pdo-exec', 'DO 1; SET NAMES gbk'];
+        yield 'multi-statement behind a quoted semicolon' => ['pdo-exec', "DO 'a;b'; SET NAMES gbk"];
 
         yield 'server-side prepared statement' => [
             'pdo-exec-sequence',
@@ -165,6 +121,115 @@ final class ClientCharsetIntegrationTest extends IntegrationTestCase
 
         $this->assertSame('utf8mb4', $this->clientCharset($connection));
         $this->assertPayloadStaysOneIdentifier($connection);
+    }
+
+    /**
+     * The check query would reset lastInsertId(), ROW_COUNT() and FOUND_ROWS(): ordinary statements trigger none,
+     * also when a table, column or literal is named like a character set statement
+     */
+    public function testOrdinaryStatementsKeepLastInsertIdAndRowCount(): void
+    {
+        $this->connection->execute(
+            'CREATE TEMPORARY TABLE swiftdb_cs_names '
+            . '(id INT AUTO_INCREMENT PRIMARY KEY, `names` VARCHAR(40), `charset` VARCHAR(40), `character` INT)',
+        );
+
+        try {
+            $this->connection->execute(
+                'INSERT INTO swiftdb_cs_names (`names`, `charset`, `character`) VALUES (?, ?, 1)',
+                ['SET NAMES gbk', 'CHARACTER SET gbk'],
+            );
+            $this->connection->execute(
+                "INSERT INTO swiftdb_cs_names (`names`, `charset`, `character`) VALUES ('a; SET NAMES gbk', ?, 2)",
+                ['EXECUTE x'],
+            );
+            $this->assertSame('2', $this->connection->lastInsertId());
+
+            $this->assertSame(2, $this->connection->execute("UPDATE swiftdb_cs_names SET `charset` = 'names'"));
+            $this->assertEquals(2, $this->connection->query('SELECT ROW_COUNT()')->fetchColumn());
+
+            $this->connection->fetchAll('SELECT SQL_CALC_FOUND_ROWS `names` FROM swiftdb_cs_names LIMIT 1');
+            $this->assertEquals(2, $this->connection->query('SELECT FOUND_ROWS()')->fetchColumn());
+        } finally {
+            $this->connection->execute('DROP TEMPORARY TABLE swiftdb_cs_names');
+        }
+    }
+
+    /**
+     * With emulated prepares query() can send several statements: the check waits until the caller has read the
+     * results, then runs before the next statement
+     */
+    public function testMultiStatementQueryKeepsItsResults(): void
+    {
+        $connection = new Connection(
+            $this->config(';charset=utf8mb4', [PDO::ATTR_EMULATE_PREPARES => true]),
+            'multi-statement',
+        );
+
+        $statement = $connection->query('SET NAMES utf8mb4; SELECT 1 AS one');
+        $this->assertTrue($statement->nextRowset());
+        $this->assertEquals(1, $statement->fetchColumn());
+        $statement->closeCursor();
+        $this->assertEquals(2, $connection->query('SELECT 2')->fetchColumn());
+
+        $statement = $connection->query('SET NAMES gbk; SELECT 1 AS one');
+        $this->assertTrue($statement->nextRowset());
+        $this->assertEquals(1, $statement->fetchColumn());
+        $statement->closeCursor();
+        $this->assertRefused(static fn () => $connection->query('SELECT 2'), 'gbk');
+        $this->assertSame('utf8mb4', $this->clientCharset($connection));
+        $this->assertPayloadStaysOneIdentifier($connection);
+    }
+
+    /**
+     * A failing check does not report a statement as failed that already ran: the check is repeated before the
+     * next statement, which fails as it would without SwiftDb (PDO leaves the second result of exec() unread)
+     */
+    public function testFailingCheckAfterAStatementIsRepeatedBeforeTheNextOne(): void
+    {
+        $connection = new Connection($this->config(';charset=utf8mb4'), 'unread-result');
+
+        $this->assertSame(0, $connection->getPdo()->exec('SELECT 1; SET NAMES utf8mb4'));
+
+        $this->expectException(PDOException::class);
+        $this->expectExceptionMessage('2014');
+
+        $connection->query('SELECT 2');
+    }
+
+    public function testRefusedSwitchRestoresTheCollationSetBefore(): void
+    {
+        $this->connection->execute('SET collation_connection = utf8mb4_bin');
+
+        try {
+            $this->assertRefused(fn () => $this->connection->execute('SET NAMES gbk'), 'gbk');
+            $this->assertSame(['utf8mb4', 'utf8mb4', 'utf8mb4_bin'], $this->sessionCharsets($this->connection));
+        } finally {
+            $this->connection->execute('SET NAMES utf8mb4');
+        }
+    }
+
+    /**
+     * The server restores the client character set when a stored procedure returns, also after SET NAMES or a
+     * prepared statement inside it, so CALL is not checked (the results character set is not restored, but it does
+     * not change how statements are read)
+     */
+    public function testStoredProcedureCannotLeaveAnUnsafeCharset(): void
+    {
+        $this->connection->execute('DROP PROCEDURE IF EXISTS swiftdb_cs_switch');
+        $this->connection->execute(
+            "CREATE PROCEDURE swiftdb_cs_switch() BEGIN SET NAMES gbk; SET @swiftdb_cs_q = 'SET NAMES sjis'; "
+            . 'PREPARE swiftdb_cs_s FROM @swiftdb_cs_q; EXECUTE swiftdb_cs_s; DEALLOCATE PREPARE swiftdb_cs_s; END',
+        );
+
+        try {
+            $this->connection->execute('CALL swiftdb_cs_switch()');
+            $this->assertSame('utf8mb4', $this->clientCharset($this->connection));
+            $this->assertPayloadStaysOneIdentifier($this->connection);
+        } finally {
+            $this->connection->execute('DROP PROCEDURE swiftdb_cs_switch');
+            $this->connection->execute('SET NAMES utf8mb4');
+        }
     }
 
     public function testDirectSetIsRefusedAtOnce(): void
@@ -233,106 +298,5 @@ final class ClientCharsetIntegrationTest extends IntegrationTestCase
         } finally {
             $this->connection->execute('SET NAMES utf8mb4');
         }
-    }
-
-    private function assertPayloadStaysOneIdentifier(Connection $connection): void
-    {
-        try {
-            (new QueryBuilder($connection))->table('product')->orderBy(self::PAYLOAD)->get();
-            self::fail('The crafted column must be one unknown column');
-        } catch (PDOException $e) {
-            // The whole value stayed one identifier: DESC is part of the unknown column name, not SQL
-            $this->assertStringContainsString('Unknown column', $e->getMessage());
-            $this->assertStringContainsString('DESC#', $e->getMessage());
-        }
-    }
-
-    /**
-     * @param callable(): mixed $operation
-     */
-    private function assertRefused(callable $operation, string $charset): void
-    {
-        try {
-            $operation();
-        } catch (ConnectionException $e) {
-            $this->assertStringContainsString($charset, $e->getMessage());
-            $this->assertStringContainsString('utf8mb4', $e->getMessage());
-
-            return;
-        } catch (Throwable $e) {
-            self::fail(
-                sprintf('Expected ConnectionException for %s, got %s: %s', $charset, $e::class, $e->getMessage()),
-            );
-        }
-
-        self::fail(sprintf('A session with client character set %s must be refused', $charset));
-    }
-
-    private function clientCharset(Connection $connection): string
-    {
-        $value = $connection->query('SELECT @@character_set_client')->fetchColumn();
-        $this->assertIsString($value);
-
-        return $value;
-    }
-
-    /**
-     * @return array<int, mixed>
-     */
-    private function sessionCharsets(Connection $connection): array
-    {
-        $row = $connection
-            ->query('SELECT @@character_set_client, @@character_set_results, @@collation_connection')
-            ->fetch(PDO::FETCH_NUM);
-        $this->assertIsArray($row);
-
-        return $row;
-    }
-
-    /**
-     * The client character set a plain PDO (no SwiftDb) gets with this DSN
-     */
-    private function plainSessionCharset(string $dsnSuffix): string
-    {
-        $pdo = new PDO($this->dsn($dsnSuffix), $this->username(), $this->password());
-        $statement = $pdo->query('SELECT @@character_set_client');
-        $this->assertNotFalse($statement);
-        $value = $statement->fetchColumn();
-        $this->assertIsString($value);
-
-        return $value;
-    }
-
-    private function config(string $dsnSuffix): ConnectionConfig
-    {
-        return new ConnectionConfig($this->dsn($dsnSuffix), $this->username(), $this->password());
-    }
-
-    /**
-     * @return array<string, string>
-     */
-    private function configArray(string $dsnSuffix): array
-    {
-        return ['dsn' => $this->dsn($dsnSuffix), 'username' => $this->username(), 'password' => $this->password()];
-    }
-
-    private function dsn(string $suffix): string
-    {
-        return sprintf(
-            'mysql:host=%s;port=%s;dbname=%s',
-            getenv('DB_HOST') ?: '127.0.0.1',
-            getenv('DB_PORT') ?: '33066',
-            getenv('DB_DATABASE') ?: 'methorz_test',
-        ) . $suffix;
-    }
-
-    private function username(): string
-    {
-        return getenv('DB_USERNAME') ?: 'methorz';
-    }
-
-    private function password(): string
-    {
-        return getenv('DB_PASSWORD') ?: 'methorz';
     }
 }

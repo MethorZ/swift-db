@@ -19,7 +19,8 @@ use PDOStatement;
  * the configuration sets its own PDO::ATTR_STATEMENT_CLASS or uses PDO::ATTR_PERSISTENT). Behaves like PDO otherwise.
  *
  * A MySQL session never runs with a client character set in which identifier quoting is unsafe (ClientCharset):
- * such a session is refused when it opens, and a statement that switches to one is undone and refused.
+ * such a session is refused when it opens, and a statement that may switch to one (ClientCharset::mayChange()) is
+ * checked after it ran; a switch to an unsafe one is undone and refused.
  *
  * @internal
  */
@@ -41,6 +42,12 @@ final class GuardedPdo extends PDO
      * A statement that may have switched the client character set has not been verified yet
      */
     private bool $charsetPending = false;
+
+    /**
+     * An unsafe client character set could not be undone: this session is not used any more, also not through
+     * references to this PDO or its statements kept elsewhere
+     */
+    private bool $retired = false;
 
     /**
      * @param array<int, mixed> $options
@@ -141,6 +148,7 @@ final class GuardedPdo extends PDO
      */
     public function commit(): bool
     {
+        $this->assertNotRetired();
         $this->guard->assertUsable();
 
         try {
@@ -280,10 +288,8 @@ final class GuardedPdo extends PDO
                 $this->guard->succeeded($sql);
             }
 
-            $this->statementSent(
-                $sql,
-                $result !== false && (!$result instanceof PDOStatement || $result->columnCount() === 0),
-            );
+            $this->statementSent($sql, $result !== false && (!$result instanceof PDOStatement
+                || ($result->columnCount() === 0 && !ClientCharset::hasMultipleStatements($sql))));
         }
 
         return $result;
@@ -293,7 +299,8 @@ final class GuardedPdo extends PDO
      * Records a statement sent on this session (also one that failed)
      *
      * A statement that may have switched the client character set is verified right away when it left no result
-     * set open, otherwise before the next statement.
+     * set open, otherwise before the next statement. A query() or statement with several statements may have
+     * further results the caller has not read yet, so it is verified before the next statement.
      *
      * @internal
      *
@@ -308,7 +315,7 @@ final class GuardedPdo extends PDO
         $this->charsetPending = true;
 
         if ($noOpenResult) {
-            $this->verifyClientCharset();
+            $this->verifyClientCharset(true);
         }
     }
 
@@ -316,16 +323,23 @@ final class GuardedPdo extends PDO
      * Settles a pending switch of the client character set: an unsafe one is undone and refused
      *
      * The last safe settings (client and results character set, connection collation) are restored, so the session
-     * and an open transaction go on. When they cannot be restored, the session is not used again.
+     * and an open transaction go on. When they cannot be restored, the session is retired: the Connection opens a
+     * new one for its next statement, an open transaction counts as lost, and this PDO and its statements refuse
+     * every further statement.
+     *
+     * Right after a statement ($afterStatement) a check that cannot read the character set does not throw, because
+     * the statement itself ran: the check stays pending and runs before the next statement, which it fails.
      *
      * @internal
      *
-     * @throws ConnectionException When the session was switched to an unsafe client character set, or its character
-     *                             set could not be verified
-     * @throws PDOException When the character set cannot be read (it is verified again before the next statement)
+     * @throws ConnectionException When the session was switched to an unsafe client character set, its character
+     *                             set could not be verified, or the session was retired
+     * @throws PDOException When the character set cannot be read before a statement
      */
-    public function verifyClientCharset(): void
+    public function verifyClientCharset(bool $afterStatement = false): void
     {
+        $this->assertNotRetired();
+
         if (!$this->charsetPending || $this->safeCharset === null) {
             return;
         }
@@ -342,7 +356,20 @@ final class GuardedPdo extends PDO
         try {
             $charset = $this->readCharset();
         } catch (PDOException $e) {
-            throw $this->guard->lossFor($e, $mayHaveTransaction, null, false) ?? $e;
+            // Records a lost session or transaction either way
+            $failure = $this->guard->lossFor($e, $mayHaveTransaction, null, false) ?? $e;
+
+            if ($afterStatement) {
+                return;
+            }
+
+            throw $failure;
+        } catch (ConnectionException $e) {
+            if ($afterStatement) {
+                return;
+            }
+
+            throw $e;
         }
 
         $this->charsetPending = false;
@@ -415,6 +442,8 @@ final class GuardedPdo extends PDO
      */
     private function retireSession(): void
     {
+        $this->retired = true;
+
         if (!$this->guard->isCurrent()) {
             return;
         }
@@ -426,6 +455,16 @@ final class GuardedPdo extends PDO
         }
 
         $state->sessionEnded();
+    }
+
+    /**
+     * @throws ConnectionException When the session was retired (retireSession())
+     */
+    private function assertNotRetired(): void
+    {
+        if ($this->retired) {
+            throw ConnectionException::clientCharsetUnverified();
+        }
     }
 
     private function autocommitOffAtConnect(): bool

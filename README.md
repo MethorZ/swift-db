@@ -477,8 +477,11 @@ validated and quoted; it can never change the structure of the statement.
   throws. In `update()`/`delete()`, a `whereExists()`/`whereIn()` subquery without conditions throws.
 - Connections must use an ASCII-safe character set such as `utf8mb4`: `big5`, `cp932`, `gb18030`, `gbk` and
   `sjis` are rejected, because a backtick can be part of a multi-byte character there. SwiftDb checks the
-  character set the session really runs with when it connects, so a server default is caught too, and undoes and
-  refuses a later `SET NAMES` to one of them (`ConnectionException`).
+  character set the session really runs with when it connects, so a server default or `init_connect` is caught
+  too. After every `SET`, `EXECUTE`, multi-statement string or statement type it does not know, it checks again,
+  and undoes and refuses a switch to one of them (`ConnectionException`). With your own `PDO::ATTR_STATEMENT_CLASS`
+  or `PDO::ATTR_PERSISTENT`, a prepared statement is checked before the next statement instead of when it
+  executes (see [SECURITY.md](SECURITY.md)).
 - SQL expressions go through the explicit raw methods: `selectRaw()`, `whereRaw()`/`orWhereRaw()`, `orderByRaw()`
   and `groupByRaw()`, plus `BulkUpsert::updateColumn()`. Their SQL is inserted verbatim: never put user input into
   it, bind values with `?` instead.

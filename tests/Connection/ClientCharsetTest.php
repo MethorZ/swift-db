@@ -38,29 +38,84 @@ final class ClientCharsetTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string, bool}>
+     * @return iterable<string, array{string|null, bool}>
      */
     public static function statements(): iterable
     {
+        // Every SET and EXECUTE is checked, whatever follows the keyword
         yield 'set names' => ['SET NAMES gbk', true];
-        yield 'lower case set names' => ['set names big5', true];
+        yield 'lower case set names over lines' => ["set\nnames\nbig5", true];
         yield 'set character set' => ['SET CHARACTER SET sjis', true];
+        yield 'set char set' => ['SET CHAR SET gbk', true];
         yield 'set charset' => ['SET CHARSET cp932', true];
         yield 'set character_set_client' => ["SET SESSION character_set_client = 'gbk'", true];
         yield 'set @@character_set_client' => ['SET @@session.character_set_client = gb18030', true];
-        yield 'executable comment' => ['/*!40101 SET NAMES gbk */', true];
+        yield 'set from a user variable' => ['SET character_set_client = @cs', true];
+        yield 'executable comment inside set' => ['SET /*!50000NAMES gbk */', true];
+        yield 'comments between tokens' => ['SET/**/NAMES/**/gbk', true];
+        yield 'set variable' => ['SET @x = 1', true];
+        yield 'set autocommit' => ['SET autocommit = 0', true];
+        yield 'set after a leading comment' => ["/* note */ -- line\n# hash\nSET NAMES gbk", true];
+        yield 'set in parentheses' => ['(SET NAMES gbk)', true];
         yield 'execute prepared' => ['EXECUTE stmt', true];
+        yield 'lower case execute' => ['execute stmt', true];
+        // Statements it cannot read are checked
+        yield 'executable comment at the start' => ['/*!40101 SET NAMES gbk */', true];
+        yield 'executable comment later' => ['SELECT 1 /*!50000 , 2 */', true];
+        yield 'unknown statement type' => ['HANDLER t OPEN', true];
+        yield 'unterminated leading comment' => ['/* SELECT 1', true];
+        yield 'line comment only' => ['-- SET NAMES gbk', true];
+        yield 'no keyword' => ['@x', true];
+        // Multi-statements are checked
         yield 'multi statement' => ['SELECT 1; SET NAMES gbk', true];
+        yield 'multi statement without space' => ['DO 1;SET NAMES gbk', true];
+        yield 'multi statement after a quoted semicolon' => ["SELECT 'a;b'; SET NAMES gbk", true];
+        yield 'multi statement after a backslash literal' => ["SELECT 'a\\'; SET NAMES gbk; -- '", true];
+        // Ordinary statements are not, also when they mention character sets
+        yield 'null' => [null, false];
         yield 'select' => ['SELECT `product_name` FROM `product` WHERE `product_id` = ?', false];
-        yield 'set variable' => ['SET @x = 1', false];
-        yield 'set autocommit' => ['SET autocommit = 0', false];
+        yield 'insert into a column named names' => ['INSERT INTO t (`names`, `charset`) VALUES (?, ?)', false];
+        yield 'insert with literal mentioning set names' => ["INSERT INTO t (c) VALUES ('SET NAMES gbk')", false];
+        yield 'update with a semicolon in a literal' => ["UPDATE t SET c = 'a; SET NAMES gbk'", false];
+        yield 'semicolon in a quoted identifier' => ['SELECT `a;b` FROM t', false];
+        yield 'semicolon in a double quoted string' => ['SELECT "a;b"', false];
+        yield 'semicolon in a comment' => ['SELECT 1 /* a; b */', false];
+        yield 'semicolon in a line comment' => ["SELECT 1 -- a; b\n", false];
+        yield 'trailing semicolon' => ['DELETE FROM t WHERE id = 1;', false];
+        yield 'trailing semicolon and comment' => ['DELETE FROM t; -- done', false];
+        yield 'backslash literal without semicolon' => ["SELECT 'a\\'b'", false];
+        yield 'optimizer hint' => ['SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1', false];
+        yield 'with' => ['WITH x AS (SELECT 1) SELECT * FROM x', false];
+        yield 'select in parentheses' => ['(SELECT 1) UNION (SELECT 2)', false];
+        yield 'leading comment then select' => ['/* SET NAMES gbk */ SELECT 1', false];
         yield 'call (the server restores the character set)' => ['CALL refresh()', false];
+        yield 'start transaction' => ['START TRANSACTION', false];
+        yield 'create table' => ['CREATE TEMPORARY TABLE t (`names` INT)', false];
+        yield 'prepare without execute' => ["PREPARE s FROM 'SET NAMES gbk'", false];
         yield 'column named like a word' => ['SELECT first_names FROM user', false];
     }
 
     #[DataProvider('statements')]
-    public function testMayChange(string $sql, bool $mayChange): void
+    public function testMayChange(?string $sql, bool $mayChange): void
     {
         $this->assertSame($mayChange, ClientCharset::mayChange($sql));
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function statementLists(): iterable
+    {
+        yield 'one statement' => ['SELECT 1', false];
+        yield 'one statement with trailing semicolon' => ['SELECT 1 ; ', false];
+        yield 'two statements' => ['SET NAMES utf8mb4; SELECT 1', true];
+        yield 'semicolon in a literal' => ["SELECT ';x'", false];
+        yield 'semicolon after a literal with a backslash' => ["SELECT 'a\\'; SELECT 2", true];
+    }
+
+    #[DataProvider('statementLists')]
+    public function testHasMultipleStatements(string $sql, bool $multiple): void
+    {
+        $this->assertSame($multiple, ClientCharset::hasMultipleStatements($sql));
     }
 }

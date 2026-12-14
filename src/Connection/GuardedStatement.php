@@ -56,7 +56,10 @@ final class GuardedStatement extends PDOStatement
             $this->guard->succeeded($sql);
         }
 
-        $pdo?->statementSent($sql, $executed && $this->columnCount() === 0);
+        $pdo?->statementSent(
+            $sql,
+            $executed && $this->columnCount() === 0 && !ClientCharset::hasMultipleStatements($sql),
+        );
 
         return $executed;
     }

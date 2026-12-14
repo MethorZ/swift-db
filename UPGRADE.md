@@ -7,9 +7,17 @@ character set except `big5`, `cp932`, `gb18030`, `gbk` and `sjis`, apart from th
 
 - Every MySQL connect (also reconnects and read replicas) runs one
   `SELECT @@character_set_client, @@character_set_results, @@collation_connection`.
-- A statement whose text contains `NAMES`, `CHARSET`, `CHARACTER`, `EXECUTE` or `character_set_client` as a word
-  is followed by the same query (before the next statement if it left a result set open, or if it was prepared
-  with your own statement class or on a persistent connection).
+- The same query follows every statement that may change the client character set: any `SET` (also
+  `SET @x = 1` or `SET autocommit = 0`), `EXECUTE`, a statement that does not start with a known keyword
+  (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `WITH`, `VALUES`, `TABLE`, `DO`, `SHOW`, `DESCRIBE`,
+  `EXPLAIN`, `CALL`, transaction statements, DDL and a few maintenance statements), a statement with an
+  executable comment (`/*! ... */`) anywhere, and a string with several statements (a `;` outside quotes and
+  comments followed by more SQL). It runs before the next statement instead if the statement left a result set
+  open, may have further results, or was prepared with your own statement class or on a persistent connection.
+- Ordinary `SELECT`, `INSERT`, `UPDATE`, `DELETE` and the other listed statements trigger no extra query, also when
+  a table, column or literal is called `names` or `charset`. After a checked statement, `lastInsertId()`,
+  `ROW_COUNT()`, `FOUND_ROWS()` and `SHOW WARNINGS` describe the check query, so read them after a plain
+  `INSERT`/`UPDATE`/`SELECT`, not after a `SET` or a multi-statement string.
 
 Behaviour changes:
 
@@ -17,9 +25,14 @@ Behaviour changes:
   even if the DSN names no `charset` and the character set comes from the server default or server
   configuration. Add `charset=utf8mb4` to the DSN; if the server overrides it (for example with
   `init_connect`), change the server configuration.
-- `SET NAMES`, `SET CHARACTER SET` or `SET character_set_client` to one of the five character sets, run through
-  SwiftDb (including `getPdo()`), is undone and throws `ConnectionException`. An open transaction goes on. If the
-  previous character set cannot be restored, the session is not used again (an open transaction counts as lost).
+- A statement that switches to one of the five character sets (`SET NAMES`, `SET CHAR SET`,
+  `SET character_set_client` in any spelling, `EXECUTE` of a prepared `SET NAMES`), run through SwiftDb (including
+  `getPdo()`), is undone and throws `ConnectionException`. The statement itself has run: only the character set
+  switch is undone, so in a multi-statement string the other statements have taken effect. An open transaction
+  goes on. If the previous character set cannot be restored, SwiftDb opens a new session for the next statement,
+  an open transaction counts as lost, and the old PDO and its statements refuse every further statement.
+- If the check after a statement cannot read the character set, the statement is not reported as failed (it has
+  run); the check runs again before the next statement and fails that one instead.
 
 `BulkUpsert::onDuplicateKeyUpdate()` is unchanged, but note: values under string keys are raw SQL (see
 [SECURITY.md](SECURITY.md)). Never pass request data there.

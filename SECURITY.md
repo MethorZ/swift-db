@@ -119,11 +119,19 @@ Since 2.0.1 it also checks the character set the session really runs with:
 - On every connect, including reconnects and read replicas, it reads `@@character_set_client` and throws
   `ConnectionException` when it is one of these, whatever set it (DSN, server default, `init_connect` even with
   `charset=utf8mb4` in the DSN).
-- A statement run through SwiftDb (`execute()`, `query()`, `getPdo()`) that may change the character set
-  (`SET NAMES`, `SET CHARACTER SET`, `character_set_client`, `EXECUTE` of a server-side prepared statement) is
-  followed by a check. A switch to one of these character sets is undone, and `ConnectionException` is thrown at
-  once, or before the next statement when the statement left a result set open. If the previous character set
-  cannot be restored, the session is closed and not used again.
+- A statement run through SwiftDb (`execute()`, `query()`, `getPdo()`) that may change the character set is
+  followed by a check. SwiftDb decides by statement type, not by searching for words: every `SET` and `EXECUTE`,
+  every statement that does not start with a keyword known to be harmless, every statement with an executable
+  comment (`/*! ... */`) anywhere and every string with several statements is checked, so a spelling nobody
+  listed (`SET CHAR SET`, `SET /*!50000NAMES gbk */`, a user variable, comments between tokens) is checked too.
+  `CALL` is not checked: the server restores the client character set when a stored procedure returns, also
+  after `SET NAMES` or a prepared statement inside it (covered by the integration tests).
+- A switch to one of these character sets is undone (the client and results character set and the connection
+  collation seen last are restored), and `ConnectionException` is thrown at once, or before the next statement
+  when the statement left a result set open or may have further results. The statement itself has run; only the
+  switch is undone. If the previous character set cannot be restored, the session is retired: the `Connection`
+  opens a new session for its next statement, an open transaction counts as lost, and the old `PDO` and its
+  statements throw `ConnectionException` for every further statement.
 
 What stays your responsibility:
 
@@ -132,7 +140,10 @@ What stays your responsibility:
 - With your own `PDO::ATTR_STATEMENT_CLASS` or `PDO::ATTR_PERSISTENT`, SwiftDb does not see a prepared statement
   execute. A statement that may change the character set is then checked before the next statement SwiftDb
   prepares or runs, not when it executes: execute it at once, never keep it to run later.
-- A `PDO` or `PDOStatement` you keep after SwiftDb closed or replaced its session is no longer checked.
+- A `PDO` or `PDOStatement` you keep after SwiftDb closed or replaced its session for another reason (lost
+  connection, `reconnect()`) is no longer checked.
+- Within one multi-statement string, the statements after a switch run in the new character set before the check
+  can see it. Only send multi-statement strings whose whole text you control.
 - Server configuration: SwiftDb refuses an unsafe session, it does not fix it. Set the server or account to
   `utf8mb4` if connections are refused.
 

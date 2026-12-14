@@ -102,7 +102,11 @@ final class SqlInspector
         return in_array(strtoupper($match[1]), ['1', 'ON', 'TRUE'], true);
     }
 
-    private static function verb(?string $sql): ?string
+    /**
+     * The statement's first keyword in upper case, after leading whitespace, comments and parentheses; null when it
+     * cannot be read (no keyword, an executable or unterminated comment first)
+     */
+    public static function verb(?string $sql): ?string
     {
         $body = self::body($sql);
 
