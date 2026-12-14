@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-14
+
+### Security
+- **Unsafe client character set from the server default**: when the DSN named no `charset` and the MySQL server's default character set was `gbk` (likewise `big5`, `cp932`, `gb18030`, `sjis`), the session ran in it and `ConnectionConfig` accepted it, so a crafted identifier such as an `orderBy()` column could close its backtick quoting early and append SQL. Every MySQL connection (including reconnects and read replicas) now reads the session's `@@character_set_client` when it opens and throws `ConnectionException` for these character sets, whatever set them (DSN, server default, `init_connect`).
+- A statement run through SwiftDb or its PDO that switches the client character set to one of them (`SET NAMES`, `SET CHARACTER SET`, `SET character_set_client`, executable comments, `EXECUTE` of a server-side prepared statement) is undone and refused with `ConnectionException`; if the previous character set cannot be restored, the session is not used again.
+
+### Changed
+- One extra query per MySQL connect, and one after statements that may change the client character set. See [UPGRADE.md](UPGRADE.md).
+
+### Documentation
+- README, UPGRADE.md, SECURITY.md and the `Grammar` docblock now state that `BulkUpsert::onDuplicateKeyUpdate()` inserts the values of string keys as raw SQL (never pass request data there); its behaviour is unchanged.
+- SECURITY.md lists what stays the caller's responsibility for the client character set.
+
 ## [2.0.0] - 2026-12-14
 
 ### Security

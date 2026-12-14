@@ -11,7 +11,12 @@ use InvalidArgumentException;
  *
  * Every identifier, operator, sort direction and join type that reaches a SQL string goes through this class, so no
  * value passed in those positions can change the structure of a statement. SQL expressions are only accepted through
- * the explicit *Raw() methods of the query builder.
+ * the explicit *Raw() methods of the query builder and BulkUpsert::updateColumn(), with one exception that has no
+ * Raw in its name: BulkUpsert::onDuplicateKeyUpdate() inserts the values of string keys as raw SQL. Never pass
+ * request data there.
+ *
+ * Quoting is safe only in a client character set in which a backtick cannot be part of a multi-byte character;
+ * GuardedPdo refuses sessions in the others (ClientCharset).
  *
  * @internal
  */

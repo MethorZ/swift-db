@@ -28,6 +28,9 @@ final class BulkUpsert extends BulkInsert
     /**
      * Set columns to update on duplicate key
      *
+     * List entries are column names and are quoted. Values under string keys are raw SQL expressions inserted
+     * unchanged: never pass request data there.
+     *
      * @param array<int|string, string> $columns Column names or [column => expression]; expressions are raw SQL
      */
     public function onDuplicateKeyUpdate(array $columns): self

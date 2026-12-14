@@ -1,5 +1,29 @@
 # Upgrade Guide
 
+## 2.0.0 to 2.0.1: session character set check
+
+Nothing changes for connections whose session runs in `utf8mb4`, `utf8mb3`/`utf8`, `latin1` or any other
+character set except `big5`, `cp932`, `gb18030`, `gbk` and `sjis`, apart from these extra queries:
+
+- Every MySQL connect (also reconnects and read replicas) runs one
+  `SELECT @@character_set_client, @@character_set_results, @@collation_connection`.
+- A statement whose text contains `NAMES`, `CHARSET`, `CHARACTER`, `EXECUTE` or `character_set_client` as a word
+  is followed by the same query (before the next statement if it left a result set open, or if it was prepared
+  with your own statement class or on a persistent connection).
+
+Behaviour changes:
+
+- A connection whose session runs in one of the five character sets throws `ConnectionException` when it opens,
+  even if the DSN names no `charset` and the character set comes from the server default or server
+  configuration. Add `charset=utf8mb4` to the DSN; if the server overrides it (for example with
+  `init_connect`), change the server configuration.
+- `SET NAMES`, `SET CHARACTER SET` or `SET character_set_client` to one of the five character sets, run through
+  SwiftDb (including `getPdo()`), is undone and throws `ConnectionException`. An open transaction goes on. If the
+  previous character set cannot be restored, the session is not used again (an open transaction counts as lost).
+
+`BulkUpsert::onDuplicateKeyUpdate()` is unchanged, but note: values under string keys are raw SQL (see
+[SECURITY.md](SECURITY.md)). Never pass request data there.
+
 ## 1.x to 2.0.0: identifier validation and safe writes
 
 Arguments that name tables, columns or aliases, and every operator, sort direction and join type, are now
@@ -140,8 +164,8 @@ table is set: call `table()` first.
 
 `ConnectionConfig` throws when the DSN `charset` or `Pdo\Mysql::ATTR_INIT_COMMAND` selects `big5`, `cp932`,
 `gb18030`, `gbk` or `sjis`. In these character sets a backtick can be the second byte of a multi-byte character,
-so a quoted identifier could be closed early. Use `charset=utf8mb4` in the DSN, and do not switch the session
-character set later (`SET NAMES` through raw SQL), which SwiftDb cannot see.
+so a quoted identifier could be closed early. Use `charset=utf8mb4` in the DSN. Since 2.0.1 SwiftDb also checks
+the character set the session really runs with (see above).
 
 ### Generated SQL
 
@@ -151,7 +175,9 @@ compare SQL strings need new expectations.
 
 `BulkInsert`, `BulkUpsert` and `AbstractRepository` double embedded backticks in table and column names. Names
 that relied on unescaped backticks (for example a primary-key name containing SQL) no longer work.
-`BulkUpsert::updateColumn()` expressions remain raw SQL by design: use constant expressions only.
+`BulkUpsert::updateColumn()` expressions and the values of `onDuplicateKeyUpdate()` entries with string keys
+(`['stock' => 'stock + VALUES(stock)']`) remain raw SQL by design: use constant expressions only, never request
+data.
 
 ### Query logging
 

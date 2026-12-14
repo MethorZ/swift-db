@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Connection;
 
+use MethorZ\SwiftDb\Exception\ConnectionException;
+use MethorZ\SwiftDb\Exception\TransactionLostException;
 use PDO;
 use PDOException;
 use PDOStatement;
@@ -16,6 +18,9 @@ use PDOStatement;
  * happen, also for statements run directly on this PDO and for statements it prepared (GuardedStatement, unless
  * the configuration sets its own PDO::ATTR_STATEMENT_CLASS or uses PDO::ATTR_PERSISTENT). Behaves like PDO otherwise.
  *
+ * A MySQL session never runs with a client character set in which identifier quoting is unsafe (ClientCharset):
+ * such a session is refused when it opens, and a statement that switches to one is undone and refused.
+ *
  * @internal
  */
 final class GuardedPdo extends PDO
@@ -25,7 +30,22 @@ final class GuardedPdo extends PDO
     private ?bool $rollbackOnTimeout = null;
 
     /**
+     * Last client character set settings of this MySQL session that were seen to be safe (client, results,
+     * collation_connection); null for other drivers
+     *
+     * @var array{string, string|null, string}|null
+     */
+    private ?array $safeCharset = null;
+
+    /**
+     * A statement that may have switched the client character set has not been verified yet
+     */
+    private bool $charsetPending = false;
+
+    /**
      * @param array<int, mixed> $options
+     * @throws ConnectionException When the session's client character set makes identifier quoting unsafe, from
+     *                             whatever source (DSN, init command, server default, server configuration)
      */
     public function __construct(
         SessionState $state,
@@ -35,6 +55,16 @@ final class GuardedPdo extends PDO
         array $options,
     ) {
         parent::__construct($dsn, $username, $password, $options);
+
+        if ($this->isMysql()) {
+            $charset = $this->readCharset();
+
+            if (ClientCharset::isUnsafe($charset[0])) {
+                throw ConnectionException::unsafeClientCharset($charset[0]);
+            }
+
+            $this->safeCharset = $charset;
+        }
 
         $this->guard = new SessionGuard($state, $state->advanceGeneration());
         $this->guard->attach($this, $this->autocommitOffAtConnect());
@@ -89,8 +119,15 @@ final class GuardedPdo extends PDO
             return parent::prepare($query, $options);
         }
 
-        /** @var PDOStatement|false */
-        return $this->guarded($query, false, fn (): PDOStatement|false => parent::prepare($query, $options));
+        /** @var PDOStatement|false $statement */
+        $statement = $this->guarded($query, false, fn (): PDOStatement|false => parent::prepare($query, $options));
+
+        if ($statement !== false && !$statement instanceof GuardedStatement) {
+            // Its execution is not seen (own statement class or persistent connection): verify before the next one
+            $this->statementSent($query, false);
+        }
+
+        return $statement;
     }
 
     public function beginTransaction(): bool
@@ -224,19 +261,171 @@ final class GuardedPdo extends PDO
     private function guarded(string $sql, bool $statementSent, callable $operation): mixed
     {
         $this->guard->assertUsable();
+        $this->verifyClientCharset();
         $mayHaveTransaction = $this->guard->mayHaveTransaction();
 
         try {
             $result = $operation();
         } catch (PDOException $e) {
+            if ($statementSent) {
+                // Checked before the next statement, so this error reaches the caller unchanged
+                $this->statementSent($sql, false);
+            }
+
             throw $this->guard->lossFor($e, $mayHaveTransaction, $sql, $statementSent) ?? $e;
         }
 
-        if ($result !== false && $statementSent) {
-            $this->guard->succeeded($sql);
+        if ($statementSent) {
+            if ($result !== false) {
+                $this->guard->succeeded($sql);
+            }
+
+            $this->statementSent(
+                $sql,
+                $result !== false && (!$result instanceof PDOStatement || $result->columnCount() === 0),
+            );
         }
 
         return $result;
+    }
+
+    /**
+     * Records a statement sent on this session (also one that failed)
+     *
+     * A statement that may have switched the client character set is verified right away when it left no result
+     * set open, otherwise before the next statement.
+     *
+     * @internal
+     *
+     * @throws ConnectionException When it switched to an unsafe client character set (see verifyClientCharset())
+     */
+    public function statementSent(string $sql, bool $noOpenResult): void
+    {
+        if ($this->safeCharset === null || !ClientCharset::mayChange($sql)) {
+            return;
+        }
+
+        $this->charsetPending = true;
+
+        if ($noOpenResult) {
+            $this->verifyClientCharset();
+        }
+    }
+
+    /**
+     * Settles a pending switch of the client character set: an unsafe one is undone and refused
+     *
+     * The last safe settings (client and results character set, connection collation) are restored, so the session
+     * and an open transaction go on. When they cannot be restored, the session is not used again.
+     *
+     * @internal
+     *
+     * @throws ConnectionException When the session was switched to an unsafe client character set, or its character
+     *                             set could not be verified
+     * @throws PDOException When the character set cannot be read (it is verified again before the next statement)
+     */
+    public function verifyClientCharset(): void
+    {
+        if (!$this->charsetPending || $this->safeCharset === null) {
+            return;
+        }
+
+        if (!$this->guard->isCurrent()) {
+            // The session is gone; the next one is verified when it opens
+            $this->charsetPending = false;
+
+            return;
+        }
+
+        $mayHaveTransaction = $this->guard->mayHaveTransaction();
+
+        try {
+            $charset = $this->readCharset();
+        } catch (PDOException $e) {
+            throw $this->guard->lossFor($e, $mayHaveTransaction, null, false) ?? $e;
+        }
+
+        $this->charsetPending = false;
+
+        if (!ClientCharset::isUnsafe($charset[0])) {
+            $this->safeCharset = $charset;
+
+            return;
+        }
+
+        [$client, $results, $collation] = $this->safeCharset;
+        $failure = null;
+
+        try {
+            $restored = parent::exec(sprintf(
+                "SET character_set_client = '%s', character_set_results = %s, collation_connection = '%s'",
+                $client,
+                $results === null ? 'NULL' : "'" . $results . "'",
+                $collation,
+            ));
+        } catch (PDOException $e) {
+            $this->guard->lossFor($e, $mayHaveTransaction, null, false);
+            $restored = false;
+            $failure = $e;
+        }
+
+        if ($restored === false) {
+            $this->retireSession();
+
+            throw ConnectionException::clientCharsetUnverified($failure);
+        }
+
+        throw ConnectionException::clientCharsetSwitchRefused($charset[0]);
+    }
+
+    /**
+     * Client character set, results character set and connection collation of this session
+     *
+     * @return array{string, string|null, string}
+     *
+     * @throws ConnectionException When they cannot be read (also with a silent error mode)
+     * @throws PDOException When the query fails with the exception error mode
+     */
+    private function readCharset(): array
+    {
+        $stmt = parent::query('SELECT @@character_set_client, @@character_set_results, @@collation_connection');
+        $row = $stmt === false ? false : $stmt->fetch(PDO::FETCH_NUM);
+
+        if (!is_array($row) || count($row) !== 3) {
+            throw ConnectionException::clientCharsetUnverified();
+        }
+
+        [$client, $results, $collation] = $row;
+
+        // Restored verbatim into a SET statement: only plain names are accepted
+        foreach ([$client, $results ?? 'NULL', $collation] as $name) {
+            if (!is_string($name) || preg_match('/^\w+$/D', $name) !== 1) {
+                throw ConnectionException::clientCharsetUnverified();
+            }
+        }
+
+        /** @var string $client */
+        /** @var string|null $results */
+        /** @var string $collation */
+        return [$client, $results, $collation];
+    }
+
+    /**
+     * Ends the use of this session: the Connection opens a new one, an open transaction on it counts as lost
+     */
+    private function retireSession(): void
+    {
+        if (!$this->guard->isCurrent()) {
+            return;
+        }
+
+        $state = $this->guard->state();
+
+        if ($state->loss() === null && $this->guard->inTransaction()) {
+            $state->recordLoss(TransactionLostException::closedInTransaction(), false, $this->guard->generation());
+        }
+
+        $state->sessionEnded();
     }
 
     private function autocommitOffAtConnect(): bool

@@ -95,6 +95,10 @@ SQL expressions belong in the raw methods (`selectRaw()`, `whereRaw()`, `orderBy
 `BulkUpsert::updateColumn()`). They insert SQL verbatim: never build that SQL from user input. See
 [UPGRADE.md](UPGRADE.md) for the accepted forms.
 
+One exception has no `Raw` in its name: `BulkUpsert::onDuplicateKeyUpdate()` with string keys
+(`['stock' => 'stock + VALUES(stock)']`) inserts each value as a raw SQL expression. Never pass request data
+there. Only the list form (`['price', 'stock']`) quotes its entries as column names.
+
 Conditions are never dropped silently: input that `where()`/`orWhere()` cannot use throws, and `update()`/
 `delete()` refuse an empty `whereNotIn()` list (also inside `whereIn()`/`whereExists()` subqueries) and a
 `whereNotIn()`/`whereNotExists()` subquery that returns no row by construction. These checks catch the common ways a
@@ -109,8 +113,37 @@ cannot carry throw, and a `null` value compiles to `IS NULL`/`IS NOT NULL` inste
 string.
 
 Identifier quoting relies on an ASCII-safe client character set. Connect with `charset=utf8mb4`; SwiftDb rejects
-`big5`, `cp932`, `gb18030`, `gbk` and `sjis` in every DSN `charset` key and in `Pdo\Mysql::ATTR_INIT_COMMAND`. Do not change the
-session character set later with raw SQL.
+`big5`, `cp932`, `gb18030`, `gbk` and `sjis` in every DSN `charset` key and in `Pdo\Mysql::ATTR_INIT_COMMAND`.
+Since 2.0.1 it also checks the character set the session really runs with:
+
+- On every connect, including reconnects and read replicas, it reads `@@character_set_client` and throws
+  `ConnectionException` when it is one of these, whatever set it (DSN, server default, `init_connect` even with
+  `charset=utf8mb4` in the DSN).
+- A statement run through SwiftDb (`execute()`, `query()`, `getPdo()`) that may change the character set
+  (`SET NAMES`, `SET CHARACTER SET`, `character_set_client`, `EXECUTE` of a server-side prepared statement) is
+  followed by a check. A switch to one of these character sets is undone, and `ConnectionException` is thrown at
+  once, or before the next statement when the statement left a result set open. If the previous character set
+  cannot be restored, the session is closed and not used again.
+
+What stays your responsibility:
+
+- SwiftDb has no API to inject a ready-made PDO or connection: it opens every connection itself. SQL you take from
+  `toSql()` and run on a PDO you created yourself is not checked; use `charset=utf8mb4` there.
+- With your own `PDO::ATTR_STATEMENT_CLASS` or `PDO::ATTR_PERSISTENT`, SwiftDb does not see a prepared statement
+  execute. A statement that may change the character set is then checked before the next statement SwiftDb
+  prepares or runs, not when it executes: execute it at once, never keep it to run later.
+- A `PDO` or `PDOStatement` you keep after SwiftDb closed or replaced its session is no longer checked.
+- Server configuration: SwiftDb refuses an unsafe session, it does not fix it. Set the server or account to
+  `utf8mb4` if connections are refused.
+
+#### Advisory: client character set from the server default (fixed in 2.0.1)
+
+Affected: 2.0.0. When the DSN named no `charset` and the MySQL server's default character set was `gbk` (likewise
+`big5`, `cp932`, `gb18030`, `sjis`), the session ran in that character set and `ConnectionConfig` accepted it. A
+crafted identifier such as an `orderBy()` column could then close its backtick quoting early and append SQL (for
+example a different sort direction). The same applied after `SET NAMES gbk` through raw SQL. Connections with
+`charset=utf8mb4` in the DSN on a server that honours it were not affected. Upgrade to 2.0.1, or set
+`charset=utf8mb4` in every DSN.
 
 #### 4. Query Logging
 

@@ -20,12 +20,9 @@ final readonly class ConnectionConfig
     ];
 
     /**
-     * Client character sets in which 0x60 (backtick) and 0x5C (backslash) can be the second byte of a
-     * multi-byte character. With them, doubling a backtick does not keep an identifier quoted.
-     */
-    private const UNSAFE_CHARSETS = ['big5', 'cp932', 'gb18030', 'gbk', 'sjis'];
-
-    /**
+     * Rejects a configuration that names an unsafe client character set (ClientCharset) early. The session's
+     * actual character set, whatever its source (also the server default), is checked when the connection opens.
+     *
      * @param array<int, mixed> $options
      * @throws \InvalidArgumentException When the DSN charset or the init command selects a character set in
      *                                   which identifier quoting is not safe (big5, cp932, gb18030, gbk, sjis)
@@ -78,7 +75,7 @@ final readonly class ConnectionConfig
      */
     private static function assertSafeCharset(string $dsn, array $options): void
     {
-        $unsafe = implode('|', self::UNSAFE_CHARSETS);
+        $unsafe = implode('|', ClientCharset::UNSAFE);
         $sources = [];
 
         // Every charset key counts: a later one may be the one the driver applies
@@ -98,7 +95,7 @@ final readonly class ConnectionConfig
                     'The %s selects a character set in which SwiftDb cannot quote identifiers safely'
                     . ' (%s). Use utf8mb4.',
                     $source,
-                    implode(', ', self::UNSAFE_CHARSETS),
+                    implode(', ', ClientCharset::UNSAFE),
                 ));
             }
         }

@@ -476,9 +476,14 @@ validated and quoted; it can never change the structure of the statement.
 - A `where()` closure holds conditions only: a join, limit, order, grouping, union, select or table inside it
   throws. In `update()`/`delete()`, a `whereExists()`/`whereIn()` subquery without conditions throws.
 - Connections must use an ASCII-safe character set such as `utf8mb4`: `big5`, `cp932`, `gb18030`, `gbk` and
-  `sjis` are rejected, because a backtick can be part of a multi-byte character there.
+  `sjis` are rejected, because a backtick can be part of a multi-byte character there. SwiftDb checks the
+  character set the session really runs with when it connects, so a server default is caught too, and undoes and
+  refuses a later `SET NAMES` to one of them (`ConnectionException`).
 - SQL expressions go through the explicit raw methods: `selectRaw()`, `whereRaw()`/`orWhereRaw()`, `orderByRaw()`
-  and `groupByRaw()`. Their SQL is inserted verbatim: never put user input into it, bind values with `?` instead.
+  and `groupByRaw()`, plus `BulkUpsert::updateColumn()`. Their SQL is inserted verbatim: never put user input into
+  it, bind values with `?` instead.
+- Exception without `Raw` in its name: `BulkUpsert::onDuplicateKeyUpdate()` with string keys
+  (`['stock' => 'stock + VALUES(stock)']`) inserts each value as raw SQL. Never pass request data there.
 
 See [UPGRADE.md](UPGRADE.md) for migrating code that passed expressions to the identifier methods.
 
@@ -791,7 +796,7 @@ INSERT ... ON DUPLICATE KEY UPDATE (extends BulkInsert).
 
 | Method | Description |
 |--------|-------------|
-| `onDuplicateKeyUpdate(array $columns): self` | Set columns to update |
+| `onDuplicateKeyUpdate(array $columns): self` | Set columns to update; `[col => expr]` values are raw SQL, never request data |
 | `updateColumn(string $col, string $expr): self` | Custom update expression (raw SQL, never user input) |
 | `incrementOnDuplicate(string $column): self` | Increment column on duplicate |
 | `touchUpdatedOnDuplicate(string $col): self` | Update timestamp on duplicate |
