@@ -8,6 +8,7 @@ use MethorZ\SwiftDb\Bulk\BulkInsert;
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Connection\ConnectionConfig;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
 final class BulkInsertTest extends TestCase
 {
@@ -157,5 +158,44 @@ final class BulkInsertTest extends TestCase
         // Disable ignore
         $result = $bulk->ignore(false);
         $this->assertSame($bulk, $result);
+    }
+
+    public function testColumnNamesAreEscapedInGeneratedSql(): void
+    {
+        $bulk = $this->createBulkInsert();
+        $bulk->add(['product_name' => 'A', 'x`) VALUES (1); DROP TABLE user; -- ' => 'B']);
+
+        $sql = $this->buildSql($bulk);
+
+        $this->assertSame(
+            'INSERT INTO `product` (`product_name`, `x``) VALUES (1); DROP TABLE user; -- `) VALUES (?, ?)',
+            $sql,
+        );
+    }
+
+    public function testTableNameIsEscapedInGeneratedSql(): void
+    {
+        $config = new ConnectionConfig(
+            dsn: 'mysql:host=localhost;dbname=test',
+            username: 'test',
+            password: 'test',
+        );
+        $bulk = new class (new Connection($config), 'prod`uct', 1000) extends BulkInsert {
+            public function __destruct()
+            {
+            }
+        };
+        $bulk->add(['product_name' => 'A']);
+
+        $this->assertSame('INSERT INTO `prod``uct` (`product_name`) VALUES (?)', $this->buildSql($bulk));
+    }
+
+    private function buildSql(BulkInsert $bulk): string
+    {
+        $method = new ReflectionMethod(BulkInsert::class, 'buildSql');
+        $sql = $method->invoke($bulk);
+        $this->assertIsString($sql);
+
+        return $sql;
     }
 }

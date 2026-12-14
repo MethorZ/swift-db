@@ -5,19 +5,28 @@ declare(strict_types=1);
 namespace MethorZ\SwiftDb\Query;
 
 use Closure;
+use InvalidArgumentException;
 use MethorZ\SwiftDb\Connection\Connection;
+use MethorZ\SwiftDb\Exception\DatabaseException;
 use MethorZ\SwiftDb\Pagination\PaginatedResult;
 use PDO;
 use PDOStatement;
 
 /**
  * Fluent query builder for MySQL (Laravel-style API)
+ *
+ * Identifiers (tables, columns, aliases), operators, sort directions and join types are validated and quoted, so no
+ * value passed in those positions can change the statement structure; invalid values throw
+ * InvalidArgumentException. SQL expressions are accepted only by the *Raw() methods (selectRaw(), whereRaw(),
+ * orderByRaw(), groupByRaw()), which must never receive untrusted input.
  */
 final class QueryBuilder
 {
     private string $table = '';
 
     /**
+     * Compiled select list (quoted identifiers or raw expressions)
+     *
      * @var array<string>
      */
     private array $columns = ['*'];
@@ -38,11 +47,22 @@ final class QueryBuilder
     private array $joins = [];
 
     /**
-     * @var array<array{column: string, direction: string}>
+     * Bindings of selectSub() columns, keyed by the compiled column, one entry per occurrence
+     *
+     * @var array<string, list<array<mixed>>>
+     */
+    private array $selectBindings = [];
+
+    /**
+     * Compiled ORDER BY items (quoted column with direction, or raw expressions)
+     *
+     * @var array<string>
      */
     private array $orderBy = [];
 
     /**
+     * Compiled GROUP BY items (quoted columns or raw expressions)
+     *
      * @var array<string>
      */
     private array $groupBy = [];
@@ -70,7 +90,7 @@ final class QueryBuilder
     }
 
     /**
-     * Set the table name
+     * Set the table name: table, schema.table, optionally with an alias (table AS t)
      */
     public function table(string $table): self
     {
@@ -90,31 +110,41 @@ final class QueryBuilder
     /**
      * Set the columns to select
      *
+     * Accepts *, table.*, column references with an optional alias (column AS alias) and integer literals.
+     * Use selectRaw() for expressions.
+     *
      * @param array<string>|string $columns
+     * @throws InvalidArgumentException When a column is not a valid select item
      */
     public function select(array|string $columns = ['*']): self
     {
         if (is_array($columns)) {
-            $this->columns = $columns;
+            $items = $columns;
         } else {
-            /** @var array<string> $args */
-            $args = func_get_args();
-            $this->columns = $args;
+            /** @var array<string> $items */
+            $items = func_get_args();
         }
+
+        $this->columns = array_values(array_map(Grammar::selectItem(...), $items));
+        $this->selectBindings = [];
 
         return $this;
     }
 
     /**
      * Add a column to select
+     *
+     * @throws InvalidArgumentException When a column is not a valid select item
      */
     public function addSelect(string ...$columns): self
     {
+        $compiled = array_map(Grammar::selectItem(...), $columns);
+
         if ($this->columns === ['*']) {
             $this->columns = [];
         }
 
-        foreach ($columns as $column) {
+        foreach ($compiled as $column) {
             $this->columns[] = $column;
         }
 
@@ -126,24 +156,25 @@ final class QueryBuilder
      */
     public function selectSub(Closure $callback, string $as): self
     {
+        $alias = Grammar::identifier($as);
         $subQuery = $this->newQuery();
         $callback($subQuery);
 
-        $sql = '(' . $subQuery->toSql() . ') as ' . $this->quoteIdentifier($as);
+        $sql = '(' . $subQuery->toSql() . ') AS ' . $alias;
 
         if ($this->columns === ['*']) {
             $this->columns = [];
         }
         $this->columns[] = $sql;
-
-        // Merge bindings from subquery
-        $this->bindings = array_merge($this->bindings, $subQuery->getBindings());
+        $this->selectBindings[$sql][] = $subQuery->bindings;
 
         return $this;
     }
 
     /**
      * Add a raw select expression
+     *
+     * The expression is inserted into the SQL unchanged: never pass untrusted input.
      */
     public function selectRaw(string $expression): self
     {
@@ -175,6 +206,8 @@ final class QueryBuilder
      * - where(function ($q) { ... }) - nested conditions
      *
      * @param string|array<string, mixed>|array<array<mixed>>|Closure $column
+     * @throws InvalidArgumentException When the column, operator, a condition-array entry or a nested closure
+     *                                  cannot be used (nothing is dropped silently)
      */
     public function where(
         string|array|Closure $column,
@@ -191,31 +224,15 @@ final class QueryBuilder
             return $this->whereArray($column);
         }
 
-        // Determine operator and value
-        if ($value === null && $operatorOrValue !== null) {
-            // Two arguments: where('column', $value)
-            $operator = '=';
-            $value = $operatorOrValue;
-        } else {
-            // Three arguments: where('column', '>', $value)
-            $operator = is_string($operatorOrValue) ? strtoupper($operatorOrValue) : '=';
-        }
-
-        $this->wheres[] = [
-            'type' => 'AND',
-            'kind' => 'basic',
-            'column' => $column,
-            'operator' => $operator,
-            'value' => $value,
-        ];
-
-        return $this;
+        return $this->addBasicWhere('AND', $column, func_num_args(), $operatorOrValue, $value);
     }
 
     /**
      * Add an OR WHERE clause
      *
      * @param string|array<string, mixed>|array<array<mixed>>|Closure $column
+     * @throws InvalidArgumentException When the column, operator, a condition-array entry or a nested closure
+     *                                  cannot be used (nothing is dropped silently)
      */
     public function orWhere(
         string|array|Closure $column,
@@ -232,23 +249,7 @@ final class QueryBuilder
             return $this->orWhereArray($column);
         }
 
-        // Determine operator and value
-        if ($value === null && $operatorOrValue !== null) {
-            $operator = '=';
-            $value = $operatorOrValue;
-        } else {
-            $operator = is_string($operatorOrValue) ? strtoupper($operatorOrValue) : '=';
-        }
-
-        $this->wheres[] = [
-            'type' => 'OR',
-            'kind' => 'basic',
-            'column' => $column,
-            'operator' => $operator,
-            'value' => $value,
-        ];
-
-        return $this;
+        return $this->addBasicWhere('OR', $column, func_num_args(), $operatorOrValue, $value);
     }
 
     /**
@@ -260,7 +261,7 @@ final class QueryBuilder
             $second = $operatorOrSecond;
             $operator = '=';
         } else {
-            $operator = strtoupper($operatorOrSecond);
+            $operator = Grammar::operator($operatorOrSecond);
         }
 
         $this->wheres[] = [
@@ -283,7 +284,7 @@ final class QueryBuilder
             $second = $operatorOrSecond;
             $operator = '=';
         } else {
-            $operator = strtoupper($operatorOrSecond);
+            $operator = Grammar::operator($operatorOrSecond);
         }
 
         $this->wheres[] = [
@@ -600,6 +601,8 @@ final class QueryBuilder
     /**
      * Add a raw WHERE clause
      *
+     * The SQL is inserted unchanged: pass values as bindings and never put untrusted input into $sql.
+     *
      * @param array<mixed> $bindings
      */
     public function whereRaw(string $sql, array $bindings = []): self
@@ -670,7 +673,10 @@ final class QueryBuilder
     /**
      * Add an ORDER BY clause
      *
+     * The direction must be ASC or DESC (case-insensitive). Use orderByRaw() for expressions.
+     *
      * @param string|array<array{0: string, 1?: string}>|array<string, string> $column
+     * @throws InvalidArgumentException When a column or direction is invalid
      */
     public function orderBy(string|array $column, string $direction = 'ASC'): self
     {
@@ -686,19 +692,25 @@ final class QueryBuilder
                     $col = $key;
                     $dir = is_string($value) ? $value : 'ASC';
                 }
-                $this->orderBy[] = [
-                    'column' => $col,
-                    'direction' => strtoupper($dir),
-                ];
+                $this->orderBy[] = Grammar::column($col) . ' ' . Grammar::direction($dir);
             }
 
             return $this;
         }
 
-        $this->orderBy[] = [
-            'column' => $column,
-            'direction' => strtoupper($direction),
-        ];
+        $this->orderBy[] = Grammar::column($column) . ' ' . Grammar::direction($direction);
+
+        return $this;
+    }
+
+    /**
+     * Add a raw ORDER BY expression
+     *
+     * The expression is inserted into the SQL unchanged: never pass untrusted input.
+     */
+    public function orderByRaw(string $expression): self
+    {
+        $this->orderBy[] = $expression;
 
         return $this;
     }
@@ -722,14 +734,28 @@ final class QueryBuilder
     /**
      * Add a GROUP BY clause
      *
+     * Use groupByRaw() for expressions.
+     *
      * @param array<string>|string $columns
+     * @throws InvalidArgumentException When a column is invalid
      */
     public function groupBy(array|string $columns): self
     {
-        $this->groupBy = array_merge(
-            $this->groupBy,
-            is_array($columns) ? $columns : [$columns],
-        );
+        foreach (is_array($columns) ? $columns : [$columns] as $column) {
+            $this->groupBy[] = Grammar::column($column);
+        }
+
+        return $this;
+    }
+
+    /**
+     * Add a raw GROUP BY expression
+     *
+     * The expression is inserted into the SQL unchanged: never pass untrusted input.
+     */
+    public function groupByRaw(string $expression): self
+    {
+        $this->groupBy[] = $expression;
 
         return $this;
     }
@@ -878,24 +904,33 @@ final class QueryBuilder
         $originalLimit = $this->limitValue;
         $this->limitValue = 1;
 
-        $stmt = $this->executeSelect();
-        $result = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        $this->limitValue = $originalLimit;
+        try {
+            $result = $this->executeSelect()->fetch(PDO::FETCH_ASSOC);
+        } finally {
+            $this->limitValue = $originalLimit;
+        }
 
         return is_array($result) ? $result : null;
     }
 
     /**
      * Get the count of rows
+     *
+     * @param string $column *, table.* or a column reference
+     * @throws InvalidArgumentException When the column is not a valid reference
+     * @throws DatabaseException When the query cannot be executed
      */
     public function count(string $column = '*'): int
     {
+        $expression = 'COUNT(' . Grammar::column($column, true) . ') AS aggregate';
         $originalColumns = $this->columns;
-        $this->columns = ["COUNT({$column}) as aggregate"];
+        $this->columns = [$expression];
 
-        $result = $this->first();
-        $this->columns = $originalColumns;
+        try {
+            $result = $this->first();
+        } finally {
+            $this->columns = $originalColumns;
+        }
 
         $aggregate = $result['aggregate'] ?? 0;
 
@@ -922,9 +957,12 @@ final class QueryBuilder
      * Execute an UPDATE query
      *
      * @param array<string, mixed> $values
+     * @throws InvalidArgumentException When a clause UPDATE cannot carry is set (join, limit, offset, order, group,
+     *                                  union, distinct, select) or a condition matches every row by construction
      */
     public function update(array $values): int
     {
+        $this->assertWriteReflectsQuery('UPDATE');
         $sql = $this->buildUpdateSql($values);
 
         return $this->executeStatement($sql);
@@ -932,9 +970,13 @@ final class QueryBuilder
 
     /**
      * Execute a DELETE query
+     *
+     * @throws InvalidArgumentException When a clause DELETE cannot carry is set (join, limit, offset, order, group,
+     *                                  union, distinct, select) or a condition matches every row by construction
      */
     public function delete(): int
     {
+        $this->assertWriteReflectsQuery('DELETE');
         $sql = $this->buildDeleteSql();
 
         return $this->executeStatement($sql);
@@ -961,14 +1003,13 @@ final class QueryBuilder
     }
 
     /**
-     * Get the bindings
+     * Get the bindings of toSql(), in placeholder order
      *
      * @return array<mixed>
      */
     public function getBindings(): array
     {
-        $this->bindings = [];
-        $this->buildWhereClause();
+        $this->buildSelectSql();
 
         return $this->bindings;
     }
@@ -979,6 +1020,7 @@ final class QueryBuilder
     public function reset(): self
     {
         $this->columns = ['*'];
+        $this->selectBindings = [];
         $this->wheres = [];
         $this->bindings = [];
         $this->joins = [];
@@ -1015,6 +1057,8 @@ final class QueryBuilder
 
     /**
      * Add nested WHERE conditions
+     *
+     * @throws InvalidArgumentException When the closure adds no condition (dropping it would widen the statement)
      */
     private function whereNested(Closure $callback, string $boolean): self
     {
@@ -1022,13 +1066,225 @@ final class QueryBuilder
         $query->table($this->table);
         $callback($query);
 
-        if (!empty($query->wheres)) {
+        if ($query->wheres === []) {
+            throw new InvalidArgumentException(
+                'The where() closure added no condition (often a when() inside it that did not apply).'
+                . ' Check the input that should have produced it first; leave out the group only when the'
+                . ' query is meant to run without that restriction.',
+            );
+        }
+
+        $ignored = $query->clausesBeyondConditions();
+
+        if ($query->table !== $this->table) {
+            $ignored[] = 'table()';
+        }
+
+        if ($ignored !== []) {
+            throw new InvalidArgumentException(sprintf(
+                'A where() closure groups conditions only: %s inside it would be ignored.'
+                . ' Use whereIn()/whereExists() with a subquery for that.',
+                implode(', ', $ignored),
+            ));
+        }
+
+        $this->wheres[] = [
+            'type' => $boolean,
+            'kind' => 'nested',
+            'query' => $query,
+        ];
+
+        return $this;
+    }
+
+    /**
+     * Refuse an UPDATE or DELETE that would not faithfully reflect what the caller set on the builder
+     *
+     * The UPDATE and DELETE statements consist of the table, the SET list and the WHERE conditions only. A join,
+     * limit, offset, order, grouping, union, distinct flag or column selection would be dropped, and dropping it
+     * changes which rows are written (join()->delete() or limit(1000)->delete() would hit the whole table).
+     *
+     * @throws InvalidArgumentException When such a clause is set or a condition widens the statement
+     */
+    private function assertWriteReflectsQuery(string $statement): void
+    {
+        $ignored = $this->clausesBeyondConditions();
+
+        if ($ignored !== []) {
+            throw new InvalidArgumentException(sprintf(
+                '%s refused: %s cannot be applied to %s and would be ignored, changing which rows are affected.'
+                . ' Select the target keys first and write with whereIn(), or use a raw statement.',
+                $statement,
+                implode(', ', $ignored),
+                $statement,
+            ));
+        }
+
+        $this->assertNoConditionMatchesEverything($statement, true);
+    }
+
+    /**
+     * Names of the clauses set on this builder besides table and WHERE conditions
+     *
+     * @return list<string>
+     */
+    private function clausesBeyondConditions(): array
+    {
+        return array_keys(array_filter([
+            'join()' => $this->joins !== [],
+            'limit()' => $this->limitValue !== null,
+            'offset()' => $this->offsetValue !== null,
+            'orderBy()' => $this->orderBy !== [],
+            'groupBy()' => $this->groupBy !== [],
+            'union()' => $this->unions !== [],
+            'distinct()' => $this->distinct,
+            'select()' => $this->columns !== ['*'],
+        ]));
+    }
+
+    /**
+     * Refuse conditions that match every row by construction
+     *
+     * NOT IN () is true for every row, so an empty exclusion list (often an empty result upstream) turns the
+     * statement into one that affects the whole table. The same holds one level down: a subquery used with
+     * NOT IN / NOT EXISTS that can return no row (empty IN list, LIMIT 0) excludes nothing, and a subquery used with
+     * IN / EXISTS widens with every empty NOT IN inside it. $positive tracks whether widening the current query
+     * widens the statement (true) or narrows it (false); NOT IN and NOT EXISTS flip it. Union branches of a
+     * subquery are checked with the subquery's polarity. Under positive polarity an IN / EXISTS subquery without
+     * any condition is refused as well: EXISTS over an unfiltered table is true for every row, and IN over one
+     * selects whatever the table holds (often because a when() branch did not apply).
+     *
+     * @throws InvalidArgumentException When such a condition is present
+     */
+    private function assertNoConditionMatchesEverything(string $statement, bool $positive): void
+    {
+        if (!$positive && $this->limitValue === 0) {
+            throw new InvalidArgumentException(sprintf(
+                '%s refused: a whereNotIn()/whereNotExists() subquery with limit(0) excludes nothing,'
+                . ' so the condition matches every row.',
+                $statement,
+            ));
+        }
+
+        foreach ($this->wheres as $where) {
+            $kind = $where['kind'] ?? null;
+            $not = (bool) ($where['not'] ?? false);
+            $query = $where['query'] ?? null;
+
+            if ($kind === 'in' && ($where['values'] ?? []) === [] && $not === $positive) {
+                throw new InvalidArgumentException(sprintf(
+                    '%s refused: %s with an empty list makes the condition match every row.'
+                    . ' Check why the list is empty first (often an empty result upstream); leave out the'
+                    . ' condition only when the statement is meant to affect those rows.',
+                    $statement,
+                    $positive ? 'whereNotIn()/orWhereNotIn()' : 'whereIn() inside a NOT IN / NOT EXISTS subquery',
+                ));
+            }
+
+            if (!$query instanceof self) {
+                continue;
+            }
+
+            if ($kind === 'nested') {
+                $query->assertNoConditionMatchesEverything($statement, $positive);
+            } elseif ($kind === 'in_sub' || $kind === 'exists') {
+                $subPositive = $not ? !$positive : $positive;
+
+                if ($subPositive && $query->hasUnfilteredSelect()) {
+                    throw new InvalidArgumentException(sprintf(
+                        '%s refused: a %s subquery (or one of its union branches) without conditions does not'
+                        . ' filter the rows to write. Check why the subquery has no condition first (often a'
+                        . ' when() that did not apply); only for an intended full list add an explicit one'
+                        . ' such as whereNotNull().',
+                        $statement,
+                        $kind === 'exists' ? 'whereExists()' : 'whereIn()',
+                    ));
+                }
+
+                $query->assertNoConditionMatchesEverything($statement, $subPositive);
+            }
+        }
+
+        foreach ($this->unions as $union) {
+            $union->assertNoConditionMatchesEverything($statement, $positive);
+        }
+    }
+
+    /**
+     * Whether this SELECT or any of its union branches has no WHERE condition
+     */
+    private function hasUnfilteredSelect(): bool
+    {
+        if ($this->wheres === []) {
+            return true;
+        }
+
+        foreach ($this->unions as $union) {
+            if ($union->hasUnfilteredSelect()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Add a basic comparison; a NULL value becomes IS NULL / IS NOT NULL
+     *
+     * @throws InvalidArgumentException When no value is given or the operator has no meaning against NULL
+     */
+    private function addBasicWhere(
+        string $boolean,
+        string $column,
+        int $argumentCount,
+        mixed $operatorOrValue,
+        mixed $value,
+    ): self {
+        if ($argumentCount < 2) {
+            throw new InvalidArgumentException(sprintf('where(\'%s\') needs a value to compare with.', $column));
+        }
+
+        if ($argumentCount === 2) {
+            // Two arguments: where('column', $value)
+            $operator = '=';
+            $value = $operatorOrValue;
+        } else {
+            // Three arguments: where('column', '>', $value)
+            if (!is_string($operatorOrValue)) {
+                throw new InvalidArgumentException('The where() operator must be a string such as \'=\' or \'>\'.');
+            }
+
+            $operator = Grammar::operator($operatorOrValue);
+        }
+
+        if ($value === null && $operator !== '<=>') {
+            if (!in_array($operator, ['=', '!=', '<>'], true)) {
+                throw new InvalidArgumentException(sprintf(
+                    'where(\'%s\', \'%s\', null) compares with NULL, which never matches. Check where the value'
+                    . ' comes from first: a missing filter value should stop the query, not widen it. Use'
+                    . ' whereNull()/whereNotNull() only to test the column for NULL on purpose.',
+                    $column,
+                    $operator,
+                ));
+            }
+
             $this->wheres[] = [
                 'type' => $boolean,
-                'kind' => 'nested',
-                'query' => $query,
+                'kind' => 'null',
+                'column' => $column,
+                'not' => $operator !== '=',
             ];
+
+            return $this;
         }
+
+        $this->wheres[] = [
+            'type' => $boolean,
+            'kind' => 'basic',
+            'column' => $column,
+            'operator' => $operator,
+            'value' => $value,
+        ];
 
         return $this;
     }
@@ -1040,20 +1296,8 @@ final class QueryBuilder
      */
     private function whereArray(array $conditions): self
     {
-        foreach ($conditions as $key => $value) {
-            if (is_int($key)) {
-                // Indexed array: ['column', 'operator', 'value'] or ['column', 'value']
-                if (is_array($value)) {
-                    if (count($value) === 3 && is_string($value[0])) {
-                        $this->where($value[0], $value[1], $value[2]);
-                    } elseif (count($value) === 2 && is_string($value[0])) {
-                        $this->where($value[0], $value[1]);
-                    }
-                }
-            } else {
-                // Associative: 'column' => 'value'
-                $this->where($key, $value);
-            }
+        foreach (self::normaliseConditionArray($conditions) as $condition) {
+            $this->where(...$condition);
         }
 
         return $this;
@@ -1066,21 +1310,60 @@ final class QueryBuilder
      */
     private function orWhereArray(array $conditions): self
     {
-        foreach ($conditions as $key => $value) {
-            if (is_int($key)) {
-                if (is_array($value)) {
-                    if (count($value) === 3 && is_string($value[0])) {
-                        $this->orWhere($value[0], $value[1], $value[2]);
-                    } elseif (count($value) === 2 && is_string($value[0])) {
-                        $this->orWhere($value[0], $value[1]);
-                    }
-                }
-            } else {
-                $this->orWhere($key, $value);
-            }
+        foreach (self::normaliseConditionArray($conditions) as $condition) {
+            $this->orWhere(...$condition);
         }
 
         return $this;
+    }
+
+    /**
+     * Turn a condition array into where() argument lists, rejecting every entry that cannot be used
+     *
+     * A dropped entry would widen the statement (an UPDATE or DELETE would hit more rows), so nothing is skipped.
+     * All entries are checked before any condition is added.
+     *
+     * @param array<mixed> $conditions
+     * @return list<array{0: string, 1: mixed, 2?: mixed}>
+     * @throws InvalidArgumentException When the array is empty or an entry is not a usable condition
+     */
+    private static function normaliseConditionArray(array $conditions): array
+    {
+        if ($conditions === []) {
+            throw new InvalidArgumentException('where() with an empty condition array adds no condition.');
+        }
+
+        $normalised = [];
+
+        foreach ($conditions as $key => $value) {
+            if (is_string($key)) {
+                // Associative: 'column' => value
+                $normalised[] = [$key, $value];
+
+                continue;
+            }
+
+            // List entry: ['column', 'operator', value] or ['column', value]
+            if (
+                !is_array($value)
+                || !array_is_list($value)
+                || (count($value) !== 2 && count($value) !== 3)
+                || !is_string($value[0])
+            ) {
+                throw new InvalidArgumentException(sprintf(
+                    'Invalid where() condition at key %d: expected [column, value] or [column, operator, value].'
+                    . ' A numeric column name used as an array key becomes an integer key in PHP;'
+                    . ' use where(\'%d\', $value) for such a column.',
+                    $key,
+                    $key,
+                ));
+            }
+
+            /** @var array{0: string, 1: mixed, 2?: mixed} $value */
+            $normalised[] = $value;
+        }
+
+        return $normalised;
     }
 
     /**
@@ -1127,7 +1410,7 @@ final class QueryBuilder
                 $second = $operatorOrSecond;
                 $operator = '=';
             } else {
-                $operator = $operatorOrSecond ?? '=';
+                $operator = Grammar::operator($operatorOrSecond ?? '=');
             }
 
             $this->joins[] = [
@@ -1188,6 +1471,12 @@ final class QueryBuilder
     private function buildSelectSql(): string
     {
         $this->bindings = [];
+        $occurrences = [];
+
+        foreach ($this->columns as $column) {
+            $occurrence = $occurrences[$column] = ($occurrences[$column] ?? -1) + 1;
+            $this->bindings = array_merge($this->bindings, $this->selectBindings[$column][$occurrence] ?? []);
+        }
 
         $sql = 'SELECT ';
 
@@ -1196,7 +1485,7 @@ final class QueryBuilder
         }
 
         $sql .= implode(', ', $this->columns);
-        $sql .= ' FROM ' . $this->quoteIdentifier($this->table);
+        $sql .= ' FROM ' . Grammar::table($this->table);
         $sql .= $this->buildJoinsClause();
         $sql .= $this->buildWhereClause();
         $sql .= $this->buildGroupByClause();
@@ -1218,11 +1507,11 @@ final class QueryBuilder
 
         $sets = [];
         foreach ($values as $column => $value) {
-            $sets[] = $this->quoteIdentifier($column) . ' = ?';
+            $sets[] = Grammar::column((string) $column) . ' = ?';
             $this->bindings[] = $value;
         }
 
-        $sql = 'UPDATE ' . $this->quoteIdentifier($this->table);
+        $sql = 'UPDATE ' . Grammar::table($this->table);
         $sql .= ' SET ' . implode(', ', $sets);
         $sql .= $this->buildWhereClause();
 
@@ -1236,7 +1525,7 @@ final class QueryBuilder
     {
         $this->bindings = [];
 
-        $sql = 'DELETE FROM ' . $this->quoteIdentifier($this->table);
+        $sql = 'DELETE FROM ' . Grammar::table($this->table, false);
         $sql .= $this->buildWhereClause();
 
         return $sql;
@@ -1255,8 +1544,13 @@ final class QueryBuilder
         $placeholders = array_fill(0, count($values), '?');
         $this->bindings = array_values($values);
 
-        $sql = 'INSERT INTO ' . $this->quoteIdentifier($this->table);
-        $sql .= ' (' . implode(', ', array_map([$this, 'quoteIdentifier'], $columns)) . ')';
+        $quotedColumns = array_map(
+            static fn (int|string $column): string => Grammar::column((string) $column),
+            $columns,
+        );
+
+        $sql = 'INSERT INTO ' . Grammar::table($this->table, false);
+        $sql .= ' (' . implode(', ', $quotedColumns) . ')';
         $sql .= ' VALUES (' . implode(', ', $placeholders) . ')';
 
         return $sql;
@@ -1278,11 +1572,11 @@ final class QueryBuilder
             } else {
                 $sql .= sprintf(
                     ' %s JOIN %s ON %s %s %s',
-                    $join['type'],
-                    $this->quoteIdentifier($join['table']),
-                    $join['first'],
-                    $join['operator'],
-                    $join['second'],
+                    Grammar::joinType($join['type']),
+                    Grammar::table($join['table']),
+                    Grammar::column($join['first']),
+                    Grammar::operator($join['operator']),
+                    Grammar::column($join['second']),
                 );
             }
         }
@@ -1297,8 +1591,8 @@ final class QueryBuilder
     {
         $sql = sprintf(
             ' %s JOIN %s ON ',
-            $join->getType(),
-            $this->quoteIdentifier($join->getTable()),
+            Grammar::joinType($join->getType()),
+            Grammar::table($join->getTable()),
         );
 
         $conditions = $join->getConditions();
@@ -1313,17 +1607,17 @@ final class QueryBuilder
             if ($condition['isColumn']) {
                 $sql .= sprintf(
                     '%s %s %s',
-                    $condition['first'],
-                    $condition['operator'],
-                    $condition['second'],
+                    Grammar::column($condition['first']),
+                    Grammar::operator($condition['operator']),
+                    Grammar::column($condition['second'] ?? ''),
                 );
             } elseif ($condition['operator'] === 'IS NULL' || $condition['operator'] === 'IS NOT NULL') {
-                $sql .= sprintf('%s %s', $this->quoteIdentifier($condition['first']), $condition['operator']);
+                $sql .= sprintf('%s %s', Grammar::column($condition['first']), $condition['operator']);
             } else {
                 $sql .= sprintf(
                     '%s %s ?',
-                    $this->quoteIdentifier($condition['first']),
-                    $condition['operator'],
+                    Grammar::column($condition['first']),
+                    Grammar::operator($condition['operator']),
                 );
             }
         }
@@ -1390,8 +1684,8 @@ final class QueryBuilder
     private function buildBasicWhere(array $where): string
     {
         $columnValue = $where['column'] ?? '';
-        $column = $this->quoteIdentifier(is_string($columnValue) ? $columnValue : '');
-        $operator = is_string($where['operator'] ?? null) ? $where['operator'] : '=';
+        $column = Grammar::column(is_string($columnValue) ? $columnValue : '');
+        $operator = Grammar::operator(is_string($where['operator'] ?? null) ? $where['operator'] : '=');
         $this->bindings[] = $where['value'] ?? null;
 
         return "{$column} {$operator} ?";
@@ -1406,9 +1700,9 @@ final class QueryBuilder
     {
         $firstValue = $where['first'] ?? '';
         $secondValue = $where['second'] ?? '';
-        $first = $this->quoteIdentifier(is_string($firstValue) ? $firstValue : '');
-        $second = $this->quoteIdentifier(is_string($secondValue) ? $secondValue : '');
-        $operator = is_string($where['operator'] ?? null) ? $where['operator'] : '=';
+        $first = Grammar::column(is_string($firstValue) ? $firstValue : '');
+        $second = Grammar::column(is_string($secondValue) ? $secondValue : '');
+        $operator = Grammar::operator(is_string($where['operator'] ?? null) ? $where['operator'] : '=');
 
         return "{$first} {$operator} {$second}";
     }
@@ -1421,7 +1715,7 @@ final class QueryBuilder
     private function buildInWhere(array $where): string
     {
         $columnValue = $where['column'] ?? '';
-        $column = $this->quoteIdentifier(is_string($columnValue) ? $columnValue : '');
+        $column = Grammar::column(is_string($columnValue) ? $columnValue : '');
         $values = is_array($where['values'] ?? null) ? $where['values'] : [];
         $not = (bool) ($where['not'] ?? false);
         $operator = $not ? 'NOT IN' : 'IN';
@@ -1444,14 +1738,14 @@ final class QueryBuilder
     private function buildInSubWhere(array $where): string
     {
         $columnValue = $where['column'] ?? '';
-        $column = $this->quoteIdentifier(is_string($columnValue) ? $columnValue : '');
+        $column = Grammar::column(is_string($columnValue) ? $columnValue : '');
         /** @var self $subQuery */
         $subQuery = $where['query'];
         $not = (bool) ($where['not'] ?? false);
         $operator = $not ? 'NOT IN' : 'IN';
 
         $subSql = $subQuery->toSql();
-        $this->bindings = array_merge($this->bindings, $subQuery->getBindings());
+        $this->bindings = array_merge($this->bindings, $subQuery->bindings);
 
         return "{$column} {$operator} ({$subSql})";
     }
@@ -1464,7 +1758,7 @@ final class QueryBuilder
     private function buildNullWhere(array $where): string
     {
         $columnValue = $where['column'] ?? '';
-        $column = $this->quoteIdentifier(is_string($columnValue) ? $columnValue : '');
+        $column = Grammar::column(is_string($columnValue) ? $columnValue : '');
         $not = (bool) ($where['not'] ?? false);
         $operator = $not ? 'IS NOT NULL' : 'IS NULL';
 
@@ -1479,7 +1773,7 @@ final class QueryBuilder
     private function buildBetweenWhere(array $where): string
     {
         $columnValue = $where['column'] ?? '';
-        $column = $this->quoteIdentifier(is_string($columnValue) ? $columnValue : '');
+        $column = Grammar::column(is_string($columnValue) ? $columnValue : '');
         $values = is_array($where['values'] ?? null) ? $where['values'] : [null, null];
         $not = (bool) ($where['not'] ?? false);
         $operator = $not ? 'NOT BETWEEN' : 'BETWEEN';
@@ -1503,7 +1797,7 @@ final class QueryBuilder
         $operator = $not ? 'NOT EXISTS' : 'EXISTS';
 
         $subSql = $subQuery->toSql();
-        $this->bindings = array_merge($this->bindings, $subQuery->getBindings());
+        $this->bindings = array_merge($this->bindings, $subQuery->bindings);
 
         return "{$operator} ({$subSql})";
     }
@@ -1554,7 +1848,8 @@ final class QueryBuilder
 
         $sql = $where['sql'] ?? '';
 
-        return is_string($sql) ? $sql : '';
+        // Parenthesized so a top-level OR in the expression cannot escape the conditions around it
+        return is_string($sql) && $sql !== '' ? '(' . $sql . ')' : '';
     }
 
     /**
@@ -1566,7 +1861,7 @@ final class QueryBuilder
             return '';
         }
 
-        return ' GROUP BY ' . implode(', ', array_map([$this, 'quoteIdentifier'], $this->groupBy));
+        return ' GROUP BY ' . implode(', ', $this->groupBy);
     }
 
     /**
@@ -1578,12 +1873,7 @@ final class QueryBuilder
             return '';
         }
 
-        $parts = array_map(
-            fn (array $order) => $this->quoteIdentifier($order['column']) . ' ' . $order['direction'],
-            $this->orderBy,
-        );
-
-        return ' ORDER BY ' . implode(', ', $parts);
+        return ' ORDER BY ' . implode(', ', $this->orderBy);
     }
 
     /**
@@ -1617,30 +1907,10 @@ final class QueryBuilder
         foreach ($this->unions as $index => $union) {
             $unionType = ($this->unionAll[$index] ?? false) ? 'UNION ALL' : 'UNION';
             $sql .= ' ' . $unionType . ' ' . $union->toSql();
-            $this->bindings = array_merge($this->bindings, $union->getBindings());
+            $this->bindings = array_merge($this->bindings, $union->bindings);
         }
 
         return $sql;
-    }
-
-    /**
-     * Quote an identifier (table/column name)
-     */
-    private function quoteIdentifier(string $identifier): string
-    {
-        // Handle table.column format
-        if (str_contains($identifier, '.')) {
-            $parts = explode('.', $identifier);
-
-            return implode('.', array_map(fn ($part) => "`{$part}`", $parts));
-        }
-
-        // Don't quote if it contains special characters (expressions)
-        if (preg_match('/[()* ]/', $identifier)) {
-            return $identifier;
-        }
-
-        return "`{$identifier}`";
     }
 
     /**

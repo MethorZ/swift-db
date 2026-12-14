@@ -9,6 +9,9 @@ use Psr\Log\NullLogger;
 
 /**
  * Query logger for debugging and monitoring
+ *
+ * Bound parameter values often hold personal data or secrets (passwords, tokens), so they are replaced with
+ * '[REDACTED]' unless $logParameters is enabled. Enable it only in development.
  */
 final class QueryLogger
 {
@@ -17,10 +20,16 @@ final class QueryLogger
      */
     private array $queries = [];
 
+    private const REDACTED = '[REDACTED]';
+
     private bool $enabled = true;
 
+    /**
+     * @param bool $logParameters Log bound parameter values in clear text (default: redacted)
+     */
     public function __construct(
         private readonly LoggerInterface $logger = new NullLogger(),
+        private readonly bool $logParameters = false,
     ) {
     }
 
@@ -57,6 +66,10 @@ final class QueryLogger
     {
         if (!$this->enabled) {
             return;
+        }
+
+        if (!$this->logParameters) {
+            $params = array_map(static fn (mixed $value): string => self::REDACTED, $params);
         }
 
         $this->queries[] = [

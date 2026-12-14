@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Tests\Bulk;
 
+use MethorZ\SwiftDb\Bulk\BulkInsert;
 use MethorZ\SwiftDb\Bulk\BulkUpsert;
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Connection\ConnectionConfig;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
 final class BulkUpsertTest extends TestCase
 {
@@ -177,5 +179,31 @@ final class BulkUpsertTest extends TestCase
         // Test ignore() inherited from BulkInsert
         $result = $bulk->ignore(true);
         $this->assertSame($bulk, $result);
+    }
+
+    public function testUpdateColumnNamesAreEscapedInGeneratedSql(): void
+    {
+        $config = new ConnectionConfig(
+            dsn: 'mysql:host=localhost;dbname=test',
+            username: 'test',
+            password: 'test',
+        );
+        $bulk = new BulkUpsert(new Connection($config), 'product', 1000);
+        $bulk->add(['product_id' => 1, 'product_stock' => 5]);
+        $bulk->onDuplicateKeyUpdate(['product_stock', 'a`b']);
+        $bulk->incrementOnDuplicate('c`d');
+
+        // Reflect on the instance so the BulkUpsert override is called
+        $sql = new ReflectionMethod($bulk, 'buildSql')->invoke($bulk);
+
+        $this->assertSame(
+            'INSERT INTO `product` (`product_id`, `product_stock`) VALUES (?, ?)'
+            . ' ON DUPLICATE KEY UPDATE `product_stock` = VALUES(`product_stock`),'
+            . ' `a``b` = VALUES(`a``b`), `c``d` = `c``d` + VALUES(`c``d`)',
+            $sql,
+        );
+
+        // Discard pending rows so the destructor does not flush against the unreachable test connection
+        new ReflectionMethod(BulkInsert::class, 'reset')->invoke($bulk);
     }
 }

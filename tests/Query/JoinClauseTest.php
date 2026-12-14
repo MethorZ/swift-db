@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Tests\Query;
 
+use InvalidArgumentException;
 use MethorZ\SwiftDb\Query\JoinClause;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class JoinClauseTest extends TestCase
@@ -370,5 +372,129 @@ final class JoinClauseTest extends TestCase
         $bindings = $join->getBindings();
 
         $this->assertEquals(['first', 'second', 'third'], $bindings);
+    }
+
+    // =========================================================================
+    // INJECTION THROUGH OPERATORS AND JOIN TYPES
+    // =========================================================================
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function injectedOperators(): iterable
+    {
+        yield 'tautology' => ['= 1 OR 1 = 1 OR a.id ='];
+        yield 'comment' => ['= b.id -- '];
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testOnRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        (new JoinClause('INNER', 'b'))->on('a.id', $operator, 'b.id');
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testOrOnRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        (new JoinClause('INNER', 'b'))->orOn('a.id', $operator, 'b.id');
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testWhereRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        (new JoinClause('INNER', 'b'))->where('b.active', $operator, 1);
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testOrWhereRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        (new JoinClause('INNER', 'b'))->orWhere('b.active', $operator, 1);
+    }
+
+    public function testOperatorIsNormalised(): void
+    {
+        $join = (new JoinClause('INNER', 'b'))->where('b.name', 'not like', '%x%');
+
+        $this->assertSame('NOT LIKE', $join->getConditions()[0]['operator']);
+    }
+
+    public function testRejectsUnknownJoinType(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        new JoinClause('INNER JOIN user ON 1 = 1 LEFT', 'b');
+    }
+
+    public function testJoinTypeIsNormalised(): void
+    {
+        $this->assertSame('LEFT', (new JoinClause('left', 'b'))->getType());
+    }
+
+    /**
+     * @return iterable<string, array{string, list<mixed>, string, string}>
+     */
+    public static function nullComparisons(): iterable
+    {
+        yield 'two-argument null' => ['where', ['c.x', null], 'AND', 'IS NULL'];
+        yield '= null' => ['where', ['c.x', '=', null], 'AND', 'IS NULL'];
+        yield '!= null' => ['where', ['c.x', '!=', null], 'AND', 'IS NOT NULL'];
+        yield '<> null' => ['orWhere', ['c.x', '<>', null], 'OR', 'IS NOT NULL'];
+    }
+
+    /**
+     * @param list<mixed> $arguments
+     */
+    #[DataProvider('nullComparisons')]
+    public function testNullComparisonsBecomeNullChecks(
+        string $method,
+        array $arguments,
+        string $type,
+        string $operator,
+    ): void {
+        $join = new JoinClause('INNER', 'c');
+        $join->{$method}(...$arguments);
+
+        $condition = $join->getConditions()[0];
+        $this->assertSame($type, $condition['type']);
+        $this->assertSame($operator, $condition['operator']);
+        $this->assertSame([], $join->getBindings());
+    }
+
+    public function testNullSafeComparisonKeepsBinding(): void
+    {
+        $join = (new JoinClause('INNER', 'c'))->where('c.x', '<=>', null);
+
+        $this->assertSame('<=>', $join->getConditions()[0]['operator']);
+        $this->assertSame([null], $join->getBindings());
+    }
+
+    public function testOrderingOperatorAgainstNullThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        (new JoinClause('INNER', 'c'))->where('c.x', '>', null);
+    }
+
+    public function testNullComparisonMessageAsksToCheckTheValueFirst(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/never matches\. Check where the value comes from first/');
+
+        (new JoinClause('INNER', 'c'))->where('c.x', '>', null);
+    }
+
+    public function testWhereWithoutValueThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        (new JoinClause('INNER', 'c'))->orWhere('c.x');
     }
 }

@@ -218,8 +218,9 @@ final class SessionGuardIntegrationTest extends IntegrationTestCase
     {
         $idStmt = $victim->getPdo()->query('SELECT CONNECTION_ID()');
         self::assertNotFalse($idStmt);
-        $this->admin->exec('KILL ' . (int) $idStmt->fetchColumn());
-        usleep(300000);
+        $sessionId = (int) $idStmt->fetchColumn();
+        $this->admin->exec('KILL ' . $sessionId);
+        $this->awaitSessionEnd($this->admin, $sessionId);
     }
 
     private function insertSql(): string

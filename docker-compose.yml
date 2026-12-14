@@ -3,13 +3,15 @@ services:
   database:
     image: mysql:8.4
     container_name: methorz-database-test-db
+    # Throwaway test credentials: the port is published on the loopback interface only,
+    # so the database is not reachable from other hosts on the network.
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: methorz_test
       MYSQL_USER: methorz
       MYSQL_PASSWORD: methorz
     ports:
-      - "33066:3306"
+      - "127.0.0.1:33066:3306"
     volumes:
       - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:

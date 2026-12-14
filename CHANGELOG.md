@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-14
+
+### Security
+- **SQL injection through identifiers and keywords**: sort directions, comparison operators, column names (including those with spaces or parentheses), `count()` columns, table names and join types were interpolated into SQL unchecked in `QueryBuilder` and `JoinClause`, and column and table names were not escaped in `BulkInsert`, `BulkUpsert` and `AbstractRepository`. Identifiers are now validated (`name`, `table.column`, `schema.table.column`, `*`, `table.*`, `name AS alias`) and backtick-quoted with embedded backticks doubled; operators, directions and join types are checked against allowlists. Anything else throws `InvalidArgumentException` before a statement is built. See [UPGRADE.md](UPGRADE.md).
+- `QueryLogger` no longer records bound parameters by default: they are replaced by `[REDACTED]` in `getQueries()` and in the PSR-3 log context. Opt in with `new QueryLogger($logger, logParameters: true)` or the `database.log_query_parameters` setting (`true` only).
+- **Conditions dropped silently**: `where()`/`orWhere()` skipped condition-array entries they could not use, including a numeric column key such as `'5'` (PHP turns it into the integer `5`), and nested closures that added no condition, so `update()`/`delete()` could affect every row. Such input now throws `InvalidArgumentException`, as does an empty condition array. `update()` and `delete()` refuse an empty `whereNotIn()`/`orWhereNotIn()` list (it matches every row); an empty `whereIn()` still matches nothing.
+- **Writes ignored builder clauses**: `update()` and `delete()` dropped `join()`, `limit()`, `offset()`, `orderBy()`, `groupBy()`, `union()`, `distinct()` and `select()`, so `join(...)->delete()` or `limit(1000)->delete()` affected every row matching the WHERE alone. They now throw `InvalidArgumentException` when any of these is set.
+- **Subqueries widening writes**: the empty-`NOT IN` refusal now follows `whereIn()`/`whereExists()` subqueries, and `update()`/`delete()` also refuse a `whereNotIn()`/`whereNotExists()` subquery that returns no row by construction (an empty `whereIn()` list or `limit(0)` inside), since such an exclusion matches every row.
+- **Subqueries without conditions**: in `update()`/`delete()`, a `whereExists()` or `whereIn()` subquery with no condition (for example because a `when()` branch did not apply), or with a `union()` branch that has none, is refused, as is an empty `whereNotIn()` inside a `union()` branch of such a subquery. An unfiltered `EXISTS` is true for every row.
+- **Clauses dropped inside where() groups**: a `where(function ($q) { ... })` group compiles its conditions only, so `join()`, `limit()`, `offset()`, `orderBy()`, `groupBy()`, `union()`, `distinct()`, `select()` or another `table()` inside it were dropped silently. They now throw `InvalidArgumentException`.
+- **NULL comparisons**: `where('x', '!=', null)` compiled to `` `x` = ? `` with the string `'!='` bound (likewise `'='`, `'<>'` and every other operator), matching the wrong rows. `where('x', null)`, `where('x', '=', null)` and `['x' => null]` now compile to `IS NULL`, `'!='`/`'<>'` with `null` to `IS NOT NULL`; `'<=>'` keeps the null-safe comparison, other operators with `null` and `where('x')` without a value throw. The same applies to `JoinClause::where()`/`orWhere()`.
+- **Raw conditions escaping their group**: `whereRaw()`/`orWhereRaw()` SQL was inserted unparenthesized, so `where('tenant_id', 1)->whereRaw('a OR b')` produced `tenant_id = ? AND a OR b` and matched other tenants' rows. Raw conditions are now wrapped in parentheses.
+- `ConnectionConfig` rejects client character sets in which a backtick can be the trail byte of a multi-byte character (`big5`, `cp932`, `gb18030`, `gbk`, `sjis`), in any DSN `charset` key (a repeated key is checked too) or in `Pdo\Mysql::ATTR_INIT_COMMAND`: identifier quoting is not safe there. Use `utf8mb4`.
+- `docker-compose.yml` binds the development MySQL port to `127.0.0.1` only, so its throwaway credentials are not reachable from the network.
+
+### Added
+- `QueryBuilder::orderByRaw(string $expression)` and `QueryBuilder::groupByRaw(string $expression)` for SQL expressions in ORDER BY and GROUP BY.
+- `QueryLogger` constructor parameter `bool $logParameters = false` and the `database.log_query_parameters` configuration key.
+
+### Changed
+- **Breaking**: `select()`, `addSelect()`, `where*()`, `orderBy()`, `groupBy()`, `count()`, `table()`/`from()`, joins and `JoinClause` reject SQL expressions, unknown operators, sort directions and join types with `InvalidArgumentException`. Use `selectRaw()`, `whereRaw()`, `orderByRaw()` or `groupByRaw()` for expressions.
+- **Breaking**: `where()`/`orWhere()` throw for an empty condition array, malformed or numeric-keyed entries and closures without conditions; `update()`/`delete()` throw for an empty `whereNotIn()` list; `ConnectionConfig` throws for the character sets listed under Security.
+- **Breaking**: `update()`/`delete()` throw when `join()`, `limit()`, `offset()`, `orderBy()`, `groupBy()`, `union()`, `distinct()` or `select()` is set, or when a subquery condition matches every row by construction (see Security).
+- `whereRaw()`/`orWhereRaw()` conditions are emitted in parentheses: tests comparing SQL strings need new expectations.
+- **Breaking**: `where($column, null)` (and `= null`, `['col' => null]`) means `IS NULL`, `!= null`/`<> null` means `IS NOT NULL`; before, they matched no row or next to none. A write with a value that can be `null` now affects the NULL rows, or with `!=`/`<>` every non-NULL row (see UPGRADE.md). `where($column)` without a value, other operators against `null`, a non-string operator and non-condition clauses inside a `where()` closure throw `InvalidArgumentException`. Three arguments always mean column, operator, value.
+- **Breaking**: `update()`/`delete()` throw for a `whereExists()`/`whereIn()` subquery without conditions (see Security).
+- `getBindings()` returns the bindings of `toSql()` in placeholder order, including joins, `selectSub()` and unions; before, it returned the WHERE bindings only, and the bindings of `selectSub()` columns and of unions and joins inside `whereIn()`/`whereExists()` subqueries were lost, failing with a parameter-count error. **Breaking**: it compiles the whole SELECT, so it throws `InvalidArgumentException` when no table is set.
+- `examples/Repository/ProductRepository.php` no longer calls the non-existent `JoinClause::whereRaw()`.
+- Refusal messages ask to check the input (value, list, subquery condition) before suggesting a wider alternative.
+- `first()` and `count()` restore the builder's limit and columns even when the query throws.
+- `composer.json` branch alias `dev-main` is now `2.0-dev`.
+- Dependabot checks Composer and GitHub Actions updates weekly (`.github/dependabot.yml`).
+- **Breaking**: `QueryLogger` redacts bound parameters unless explicitly enabled (see Security).
+- Generated SQL quotes every identifier (`` `product`.`product_id` ``, `` `product` AS `p` ``) and writes subquery aliases as `` ) AS `alias` ``; operators and directions are normalised to upper case. Code that compares generated SQL strings must be updated; query results are unchanged.
+- Development dependency floors raised: phpunit/phpunit ^13.5, phpstan/phpstan ^2.4, slevomat/coding-standard ^8.32, squizlabs/php_codesniffer ^4.0.4.
+- CI uses Composer 2.11.4, pins every GitHub Action to a commit SHA and runs with a read-only token (`contents: read`).
+
 ## [1.4.0] - 2026-11-30
 
 ### Added

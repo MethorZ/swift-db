@@ -28,6 +28,8 @@ final class TransactionLossIntegrationTest extends IntegrationTestCase
 
     private const PROBE_EVENT = 'swiftdb_loss_probe_kill';
 
+    private const PROBE_HOLD_LOCK = 'swiftdb_loss_probe_hold';
+
     private PDO $admin;
 
     private Connection $victim;
@@ -324,19 +326,22 @@ final class TransactionLossIntegrationTest extends IntegrationTestCase
         );
         $this->admin->exec(
             'CREATE PROCEDURE ' . self::PROBE_PROCEDURE . '() BEGIN '
-            . 'INSERT INTO ' . self::PROBE_TABLE . " (note) VALUES ('once'); DO SLEEP(5); END",
+            . 'INSERT INTO ' . self::PROBE_TABLE . " (note) VALUES ('once'); "
+            . "DO GET_LOCK('" . self::PROBE_HOLD_LOCK . "', 30); END",
         );
-        $sessionId = $this->victimSessionId();
-        $this->admin->exec(
-            'CREATE EVENT ' . self::PROBE_EVENT . ' ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 SECOND '
-            . 'ON COMPLETION NOT PRESERVE DO KILL ' . $sessionId,
-        );
+        // The procedure blocks on this lock after its write; the event kills it only once it waits there
+        $held = $this->admin->query("SELECT GET_LOCK('" . self::PROBE_HOLD_LOCK . "', 0)");
+        self::assertNotFalse($held);
+        self::assertSame(1, (int) $held->fetchColumn());
+        $this->armKillWhenWaiting($this->admin, self::PROBE_EVENT, $this->victimSessionId(), ['User lock']);
 
         try {
             $this->victim->execute('CALL ' . self::PROBE_PROCEDURE . '()');
             self::fail('The lost write must be reported');
         } catch (PDOException $e) {
             self::assertTrue($this->victim->isConnectionLost($e));
+        } finally {
+            $this->admin->exec("DO RELEASE_LOCK('" . self::PROBE_HOLD_LOCK . "')");
         }
 
         $count = $this->admin->query('SELECT COUNT(*) FROM ' . self::PROBE_TABLE);
@@ -368,9 +373,9 @@ final class TransactionLossIntegrationTest extends IntegrationTestCase
 
     private function killVictimSession(): void
     {
-        $this->admin->exec('KILL ' . $this->victimSessionId());
-        // Let the server close the socket before the next statement is sent
-        usleep(300000);
+        $sessionId = $this->victimSessionId();
+        $this->admin->exec('KILL ' . $sessionId);
+        $this->awaitSessionEnd($this->admin, $sessionId);
     }
 
     private function dsn(): string

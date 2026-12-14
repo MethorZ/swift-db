@@ -599,7 +599,8 @@ final class QueryBuilderIntegrationTest extends IntegrationTestCase
 
         $results = $this->builder
             ->table('product')
-            ->select(['product_category_id', 'COUNT(*) as count'])
+            ->select('product_category_id')
+            ->selectRaw('COUNT(*) as count')
             ->groupBy('product_category_id')
             ->get();
 

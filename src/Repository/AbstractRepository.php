@@ -16,6 +16,7 @@ use MethorZ\SwiftDb\Exception\EntityException;
 use MethorZ\SwiftDb\Exception\OptimisticLockException;
 use MethorZ\SwiftDb\Exception\QueryException;
 use MethorZ\SwiftDb\Pagination\PaginatedResult;
+use MethorZ\SwiftDb\Query\Grammar;
 use MethorZ\SwiftDb\Query\QueryBuilder;
 use MethorZ\SwiftDb\Query\QueryLogger;
 use MethorZ\SwiftDb\Trait\TimestampsTrait;
@@ -95,9 +96,9 @@ abstract class AbstractRepository implements RepositoryInterface
         }
 
         $sql = sprintf(
-            'SELECT * FROM `%s` WHERE `%s` = ? LIMIT 1',
-            $this->getTableName(),
-            $this->getPrimaryKeyColumn(),
+            'SELECT * FROM %s WHERE %s = ? LIMIT 1',
+            Grammar::quoteName($this->getTableName()),
+            Grammar::quoteName($this->getPrimaryKeyColumn()),
         );
 
         $row = $this->fetchOne($sql, [$id]);
@@ -178,9 +179,9 @@ abstract class AbstractRepository implements RepositoryInterface
         if (!empty($idsToLoad)) {
             $placeholders = implode(', ', array_fill(0, count($idsToLoad), '?'));
             $sql = sprintf(
-                'SELECT * FROM `%s` WHERE `%s` IN (%s)',
-                $this->getTableName(),
-                $this->getPrimaryKeyColumn(),
+                'SELECT * FROM %s WHERE %s IN (%s)',
+                Grammar::quoteName($this->getTableName()),
+                Grammar::quoteName($this->getPrimaryKeyColumn()),
                 $placeholders,
             );
 
@@ -220,7 +221,7 @@ abstract class AbstractRepository implements RepositoryInterface
      */
     public function findAll(): array
     {
-        $sql = sprintf('SELECT * FROM `%s`', $this->getTableName());
+        $sql = 'SELECT * FROM ' . Grammar::quoteName($this->getTableName());
         $rows = $this->fetchAll($sql);
 
         return array_map(fn (array $row) => $this->hydrateEntity($row), $rows);
@@ -278,9 +279,9 @@ abstract class AbstractRepository implements RepositoryInterface
     public function deleteById(mixed $id): bool
     {
         $sql = sprintf(
-            'DELETE FROM `%s` WHERE `%s` = ?',
-            $this->getTableName(),
-            $this->getPrimaryKeyColumn(),
+            'DELETE FROM %s WHERE %s = ?',
+            Grammar::quoteName($this->getTableName()),
+            Grammar::quoteName($this->getPrimaryKeyColumn()),
         );
 
         $affected = $this->execute($sql, [$id]);
@@ -361,9 +362,12 @@ abstract class AbstractRepository implements RepositoryInterface
         $placeholders = array_fill(0, count($columns), '?');
 
         $sql = sprintf(
-            'INSERT INTO `%s` (%s) VALUES (%s)',
-            $this->getTableName(),
-            implode(', ', array_map(fn ($col) => "`{$col}`", $columns)),
+            'INSERT INTO %s (%s) VALUES (%s)',
+            Grammar::quoteName($this->getTableName()),
+            implode(', ', array_map(
+                static fn (int|string $column): string => Grammar::quoteName((string) $column),
+                $columns,
+            )),
             implode(', ', $placeholders),
         );
 
@@ -416,12 +420,12 @@ abstract class AbstractRepository implements RepositoryInterface
         $params = [];
 
         foreach ($data as $column => $value) {
-            $sets[] = "`{$column}` = ?";
+            $sets[] = Grammar::quoteName((string) $column) . ' = ?';
             $params[] = $value;
         }
 
         // Handle optimistic locking
-        $whereClause = "`{$pkColumn}` = ?";
+        $whereClause = Grammar::quoteName($pkColumn) . ' = ?';
         $params[] = $entity->getId();
 
         $hasVersion = $this->hasVersionTrait($entity);
@@ -432,16 +436,17 @@ abstract class AbstractRepository implements RepositoryInterface
             $versionColumn = $this->getVersionColumn($entity);
             $currentVersion = $this->getVersion($entity);
 
-            $whereClause .= " AND `{$versionColumn}` = ?";
+            $quotedVersion = Grammar::quoteName($versionColumn);
+            $whereClause .= " AND {$quotedVersion} = ?";
             $params[] = $currentVersion;
 
             // Increment version in the update
-            $sets[] = "`{$versionColumn}` = `{$versionColumn}` + 1";
+            $sets[] = "{$quotedVersion} = {$quotedVersion} + 1";
         }
 
         $sql = sprintf(
-            'UPDATE `%s` SET %s WHERE %s',
-            $this->getTableName(),
+            'UPDATE %s SET %s WHERE %s',
+            Grammar::quoteName($this->getTableName()),
             implode(', ', $sets),
             $whereClause,
         );

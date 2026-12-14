@@ -4,9 +4,14 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Tests\Query;
 
+use Closure;
+use InvalidArgumentException;
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Connection\ConnectionConfig;
+use MethorZ\SwiftDb\Exception\DatabaseException;
+use MethorZ\SwiftDb\Query\JoinClause;
 use MethorZ\SwiftDb\Query\QueryBuilder;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class QueryBuilderTest extends TestCase
@@ -37,7 +42,7 @@ final class QueryBuilderTest extends TestCase
             ->select(['product_id', 'product_name'])
             ->toSql();
 
-        $this->assertStringContainsString('SELECT product_id, product_name', $sql);
+        $this->assertStringContainsString('SELECT `product_id`, `product_name`', $sql);
         $this->assertStringContainsString('FROM `product`', $sql);
     }
 
@@ -48,7 +53,7 @@ final class QueryBuilderTest extends TestCase
             ->select('product_id')
             ->toSql();
 
-        $this->assertStringContainsString('SELECT product_id', $sql);
+        $this->assertStringContainsString('SELECT `product_id`', $sql);
     }
 
     public function testSelectDistinct(): void
@@ -689,7 +694,7 @@ final class QueryBuilderTest extends TestCase
         $sql = $builder->toSql();
         $bindings = $builder->getBindings();
 
-        $this->assertStringContainsString('WHERE product_price * product_quantity > ?', $sql);
+        $this->assertStringContainsString('WHERE (product_price * product_quantity > ?)', $sql);
         $this->assertEquals([1000], $bindings);
     }
 
@@ -705,7 +710,7 @@ final class QueryBuilderTest extends TestCase
         $bindings = $builder->getBindings();
 
         $this->assertStringContainsString('WHERE `product_active` = ?', $sql);
-        $this->assertStringContainsString('OR product_price * ? < product_cost', $sql);
+        $this->assertStringContainsString('OR (product_price * ? < product_cost)', $sql);
         $this->assertEquals([true, 0.8], $bindings);
     }
 
@@ -722,7 +727,7 @@ final class QueryBuilderTest extends TestCase
             ->toSql();
 
         $this->assertStringContainsString(
-            'INNER JOIN `category` ON product.product_category_id = category.category_id',
+            'INNER JOIN `category` ON `product`.`product_category_id` = `category`.`category_id`',
             $sql,
         );
     }
@@ -772,7 +777,7 @@ final class QueryBuilderTest extends TestCase
             ->toSql();
 
         $this->assertStringContainsString('INNER JOIN `discount` ON', $sql);
-        $this->assertStringContainsString('product.product_id = discount.product_id', $sql);
+        $this->assertStringContainsString('`product`.`product_id` = `discount`.`product_id`', $sql);
     }
 
     public function testLeftJoinWithClosure(): void
@@ -866,7 +871,8 @@ final class QueryBuilderTest extends TestCase
     {
         $sql = $this->builder
             ->table('product')
-            ->select(['product_category_id', 'COUNT(*) as count'])
+            ->select('product_category_id')
+            ->selectRaw('COUNT(*) as count')
             ->groupBy('product_category_id')
             ->toSql();
 
@@ -877,7 +883,8 @@ final class QueryBuilderTest extends TestCase
     {
         $sql = $this->builder
             ->table('order_item')
-            ->select(['order_id', 'product_id', 'SUM(quantity) as total'])
+            ->select(['order_id', 'product_id'])
+            ->selectRaw('SUM(quantity) as total')
             ->groupBy(['order_id', 'product_id'])
             ->toSql();
 
@@ -1112,7 +1119,7 @@ final class QueryBuilderTest extends TestCase
             ->limit(20)
             ->toSql();
 
-        $this->assertStringContainsString('SELECT product.*, category.category_name', $sql);
+        $this->assertStringContainsString('SELECT `product`.*, `category`.`category_name`', $sql);
         $this->assertStringContainsString('INNER JOIN `category`', $sql);
         $this->assertStringContainsString('WHERE', $sql);
         $this->assertStringContainsString('BETWEEN', $sql);
@@ -1246,5 +1253,1095 @@ final class QueryBuilderTest extends TestCase
 
         $sql = $builder->toSql();
         $this->assertStringContainsString('WHERE `product_id` = ?', $sql);
+    }
+
+    // =========================================================================
+    // INJECTION THROUGH IDENTIFIERS, OPERATORS AND DIRECTIONS
+    // =========================================================================
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function injectedDirections(): iterable
+    {
+        yield 'stacked statement' => ['ASC; DROP TABLE user'];
+        yield 'extra sort key' => ['DESC, (SELECT SLEEP(5))'];
+        yield 'conditional sort' => ['ASC, IF((SELECT 1), product_id, product_name)'];
+    }
+
+    #[DataProvider('injectedDirections')]
+    public function testOrderByRejectsInjectedDirection(string $direction): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->orderBy('product_name', $direction);
+    }
+
+    #[DataProvider('injectedDirections')]
+    public function testOrderByArrayRejectsInjectedDirection(string $direction): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->orderBy(['product_name' => $direction]);
+    }
+
+    #[DataProvider('injectedDirections')]
+    public function testOrderByIndexedArrayRejectsInjectedDirection(string $direction): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->orderBy([['product_name', $direction]]);
+    }
+
+    public function testOrderByNormalisesDirection(): void
+    {
+        $sql = $this->builder->table('product')->orderBy('product_name', ' desc ')->toSql();
+
+        $this->assertStringEndsWith('ORDER BY `product_name` DESC', $sql);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function expressionIdentifiers(): iterable
+    {
+        yield 'subquery' => ['(SELECT password FROM user LIMIT 1)'];
+        yield 'function' => ['RAND()'];
+        yield 'space' => ['product_id DESC, product_name'];
+        yield 'backtick breakout' => ['product_id` DESC, (SELECT 1) -- '];
+        yield 'dotted backtick breakout' => ['product.id`;DROP TABLE user;--'];
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testOrderByRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->orderBy($column);
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testGroupByRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->groupBy($column);
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testSelectRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->select([$column]);
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testAddSelectRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->addSelect($column);
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testWhereRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where($column, 1)->toSql();
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testWhereInRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->whereIn($column, [1])->toSql();
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testWhereNullRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->whereNull($column)->toSql();
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testTableRejectsExpression(string $table): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table($table)->toSql();
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testCountRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        // Validation fails before any connection is opened
+        $this->builder->table('product')->count($column);
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testUpdateRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where('product_id', 1)->update([$column => 1]);
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testInsertRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->insert([$column => 1]);
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testSimpleJoinRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->join('category', $column, '=', 'category.category_id')->toSql();
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testClosureJoinRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder
+            ->table('product')
+            ->join('category', fn ($join) => $join->on('product.product_category_id', $column))
+            ->toSql();
+    }
+
+    #[DataProvider('expressionIdentifiers')]
+    public function testWhereColumnRejectsExpressionColumn(string $column): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->whereColumn('product_price', '>', $column)->toSql();
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function injectedOperators(): iterable
+    {
+        yield 'tautology' => ['= 1 OR 1 = 1 OR product_id ='];
+        yield 'comment' => ['= ? -- '];
+        yield 'subquery' => ['= (SELECT password FROM user LIMIT 1) OR product_id ='];
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testWhereRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where('product_id', $operator, 1);
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testOrWhereRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->orWhere('product_id', $operator, 1);
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testWhereArrayRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where([['product_id', $operator, 1]]);
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testWhereColumnRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->whereColumn('product_price', $operator, 'product_cost');
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testOrWhereColumnRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->orWhereColumn('product_price', $operator, 'product_cost');
+    }
+
+    #[DataProvider('injectedOperators')]
+    public function testJoinRejectsInjectedOperator(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder
+            ->table('product')
+            ->join('category', 'product.product_category_id', $operator, 'category.category_id');
+    }
+
+    public function testWhereNormalisesOperator(): void
+    {
+        $sql = $this->builder->table('product')->where('product_name', 'not like', '%a%')->toSql();
+
+        $this->assertStringContainsString('WHERE `product_name` NOT LIKE ?', $sql);
+    }
+
+    public function testPreQuotedIdentifierIsReEscaped(): void
+    {
+        $sql = $this->builder->table('product')->where('`odd``name`', 1)->toSql();
+
+        $this->assertStringContainsString('WHERE `odd``name` = ?', $sql);
+    }
+
+    public function testSelectSubAliasIsEscaped(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder
+            ->table('product')
+            ->selectSub(fn ($q) => $q->table('category')->select('category_name'), 'x` FROM user -- ');
+    }
+
+    // =========================================================================
+    // LEGITIMATE FORMS AND RAW ESCAPE HATCHES
+    // =========================================================================
+
+    public function testSelectQuotesQualifiedColumnsStarsAndAliases(): void
+    {
+        $sql = $this->builder
+            ->table('product as p')
+            ->select(['p.*', 'category.category_name as name', 'product_id'])
+            ->toSql();
+
+        $this->assertSame(
+            'SELECT `p`.*, `category`.`category_name` AS `name`, `product_id` FROM `product` AS `p`',
+            $sql,
+        );
+    }
+
+    public function testSelectKeepsIntegerLiteral(): void
+    {
+        $sql = $this->builder->table('product')->select('1')->toSql();
+
+        $this->assertSame('SELECT 1 FROM `product`', $sql);
+    }
+
+    public function testJoinQuotesTableAliasAndColumns(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->leftJoin('category as c', 'product.product_category_id', '=', 'c.category_id')
+            ->toSql();
+
+        $this->assertStringContainsString(
+            'LEFT JOIN `category` AS `c` ON `product`.`product_category_id` = `c`.`category_id`',
+            $sql,
+        );
+    }
+
+    public function testClosureJoinQuotesColumns(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->join('inventory', function ($join) {
+                $join->on('product.product_id', '=', 'inventory.product_id')
+                     ->where('inventory.quantity', '>', 0)
+                     ->whereNull('inventory.deleted_at');
+            })
+            ->toSql();
+
+        $this->assertStringContainsString(
+            'INNER JOIN `inventory` ON `product`.`product_id` = `inventory`.`product_id`'
+            . ' AND `inventory`.`quantity` > ? AND `inventory`.`deleted_at` IS NULL',
+            $sql,
+        );
+    }
+
+    public function testOrderByRaw(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->orderBy('product_featured', 'DESC')
+            ->orderByRaw('FIELD(product_status, 3, 1, 2)')
+            ->toSql();
+
+        $this->assertStringEndsWith('ORDER BY `product_featured` DESC, FIELD(product_status, 3, 1, 2)', $sql);
+    }
+
+    public function testGroupByRaw(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->selectRaw('DATE(product_created) AS day')
+            ->groupBy('product_category_id')
+            ->groupByRaw('DATE(product_created)')
+            ->toSql();
+
+        $this->assertStringEndsWith('GROUP BY `product_category_id`, DATE(product_created)', $sql);
+    }
+
+    // =========================================================================
+    // NO CONDITION MAY BE DROPPED SILENTLY (a dropped condition widens UPDATE/DELETE)
+    // =========================================================================
+
+    /**
+     * @return iterable<string, array{array<mixed>}>
+     */
+    public static function conditionArraysThatWouldBeDropped(): iterable
+    {
+        // PHP turns the key '5' into the integer 5, so it cannot be told apart from a list entry
+        yield 'numeric string key' => [['5' => 'x']];
+        yield 'numeric key next to a valid one' => [['product_id' => 1, '42' => 'x']];
+        yield 'list entry that is not an array' => [['product_id']];
+        yield 'list entry with one element' => [[['product_id']]];
+        yield 'list entry with four elements' => [[['product_id', '=', 1, 2]]];
+        yield 'list entry with a non-string column' => [[[5, 'x']]];
+        yield 'list entry with string keys' => [[['column' => 'product_id', 'value' => 1]]];
+        yield 'empty list entry' => [[[]]];
+        yield 'empty condition array' => [[]];
+    }
+
+    /**
+     * @param array<mixed> $conditions
+     */
+    #[DataProvider('conditionArraysThatWouldBeDropped')]
+    public function testWhereRejectsConditionArrayEntriesThatWouldBeDropped(array $conditions): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where($conditions);
+    }
+
+    /**
+     * @param array<mixed> $conditions
+     */
+    #[DataProvider('conditionArraysThatWouldBeDropped')]
+    public function testOrWhereRejectsConditionArrayEntriesThatWouldBeDropped(array $conditions): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where('product_id', 1)->orWhere($conditions);
+    }
+
+    public function testWhereArrayListAndAssociativeFormsStillWork(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->where([
+                'product_active' => 1,
+                ['product_price', '>', 10],
+                ['product_category_id', 3],
+            ])
+            ->toSql();
+
+        $this->assertStringEndsWith(
+            'WHERE `product_active` = ? AND `product_price` > ? AND `product_category_id` = ?',
+            $sql,
+        );
+        $this->assertSame([1, 10, 3], $this->builder->getBindings());
+    }
+
+    public function testWhereRejectsNestedClosureWithoutConditions(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where(static function (QueryBuilder $query): void {
+        });
+    }
+
+    public function testOrWhereRejectsNestedClosureWithoutConditions(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where('product_id', 1)->orWhere(static function (QueryBuilder $query): void {
+        });
+    }
+
+    public function testEmptyWhereInMatchesNothing(): void
+    {
+        $sql = $this->builder->table('product')->whereIn('product_id', [])->toSql();
+
+        $this->assertStringEndsWith('WHERE 1 = 0', $sql);
+    }
+
+    public function testDeleteRefusesEmptyWhereNotIn(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('whereNotIn');
+
+        $this->builder->table('product')->whereNotIn('product_id', [])->delete();
+    }
+
+    public function testDeleteRefusesEmptyOrWhereNotIn(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where('product_id', 1)->orWhereNotIn('product_id', [])->delete();
+    }
+
+    public function testDeleteRefusesEmptyWhereNotInInsideNestedGroup(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder
+            ->table('product')
+            ->where(static function (QueryBuilder $query): void {
+                $query->where('product_id', 1)->orWhereNotIn('product_id', []);
+            })
+            ->delete();
+    }
+
+    public function testUpdateRefusesEmptyWhereNotIn(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('whereNotIn');
+
+        $this->builder->table('product')->whereNotIn('product_id', [])->update(['product_active' => 0]);
+    }
+
+    // =========================================================================
+    // UPDATE/DELETE MUST REFLECT EVERYTHING THE CALLER SET
+    // =========================================================================
+
+    /**
+     * Clauses the UPDATE and DELETE statements do not carry: running without them would affect other rows
+     *
+     * @return iterable<string, array{Closure(QueryBuilder): QueryBuilder}>
+     */
+    public static function clausesIgnoredByWrites(): iterable
+    {
+        yield 'join' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->join(
+                'category',
+                'category.category_id',
+                'product.product_category_id',
+            ),
+        ];
+        yield 'closure join' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->leftJoin(
+                'category',
+                static function (JoinClause $join): void {
+                    $join->on('category.category_id', 'product.product_category_id');
+                },
+            ),
+        ];
+        yield 'limit' => [static fn (QueryBuilder $q): QueryBuilder => $q->limit(1000)];
+        yield 'offset' => [static fn (QueryBuilder $q): QueryBuilder => $q->offset(10)];
+        yield 'orderBy' => [static fn (QueryBuilder $q): QueryBuilder => $q->orderBy('product_id')];
+        yield 'orderByRaw' => [static fn (QueryBuilder $q): QueryBuilder => $q->orderByRaw('RAND()')];
+        yield 'groupBy' => [static fn (QueryBuilder $q): QueryBuilder => $q->groupBy('product_category_id')];
+        yield 'groupByRaw' => [static fn (QueryBuilder $q): QueryBuilder => $q->groupByRaw('DATE(product_created)')];
+        yield 'distinct' => [static fn (QueryBuilder $q): QueryBuilder => $q->distinct()];
+        yield 'select' => [static fn (QueryBuilder $q): QueryBuilder => $q->select('product_id')];
+        yield 'selectRaw' => [static fn (QueryBuilder $q): QueryBuilder => $q->selectRaw('COUNT(*) AS total')];
+        yield 'union' => [static fn (QueryBuilder $q): QueryBuilder => $q->union($q->newQuery()->table('archive'))];
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('clausesIgnoredByWrites')]
+    public function testDeleteRefusesClausesItWouldIgnore(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $apply($this->builder->table('product')->where('product_active', 0))->delete();
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('clausesIgnoredByWrites')]
+    public function testUpdateRefusesClausesItWouldIgnore(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $apply($this->builder->table('product')->where('product_active', 0))->update(['product_stock' => 0]);
+    }
+
+    /**
+     * Subquery conditions that match every row of the written table by construction
+     *
+     * @return iterable<string, array{Closure(QueryBuilder): QueryBuilder}>
+     */
+    public static function subqueriesThatWidenWrites(): iterable
+    {
+        yield 'whereIn over a subquery that lost its empty NOT IN' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->whereNotIn('role', []);
+                },
+            ),
+        ];
+        yield 'whereExists over a subquery with an empty NOT IN' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereExists(
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->whereColumn('grant.product_id', 'product.product_id')->whereNotIn('role', []);
+                },
+            ),
+        ];
+        yield 'whereNotIn over a subquery that matches nothing' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereNotIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->whereIn('role', []);
+                },
+            ),
+        ];
+        yield 'whereNotExists over a subquery that matches nothing' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereNotExists(
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->whereIn('role', []);
+                },
+            ),
+        ];
+        yield 'whereNotExists over a subquery limited to no rows' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereNotExists(
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->whereColumn('grant.product_id', 'product.product_id')->limit(0);
+                },
+            ),
+        ];
+        yield 'orWhereNotIn over a nested subquery that matches nothing' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->orWhereNotIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->where(static function (QueryBuilder $nested): void {
+                        $nested->whereIn('role', []);
+                    });
+                },
+            ),
+        ];
+        yield 'three levels: IN over NOT IN over an empty IN' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->whereNotIn(
+                        'role',
+                        static function (QueryBuilder $inner): void {
+                            $inner->table('role')->select('role_id')->whereIn('role_id', []);
+                        },
+                    );
+                },
+            ),
+        ];
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('subqueriesThatWidenWrites')]
+    public function testDeleteRefusesSubqueriesThatWidenIt(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $apply($this->builder->table('product')->where('product_active', 0))->delete();
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('subqueriesThatWidenWrites')]
+    public function testUpdateRefusesSubqueriesThatWidenIt(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $apply($this->builder->table('product')->where('product_active', 0))->update(['product_stock' => 0]);
+    }
+
+    /**
+     * Constant conditions that can only narrow the write stay allowed
+     *
+     * @return iterable<string, array{Closure(QueryBuilder): QueryBuilder}>
+     */
+    public static function narrowingWrites(): iterable
+    {
+        yield 'empty whereIn' => [static fn (QueryBuilder $q): QueryBuilder => $q->whereIn('product_id', [])];
+        yield 'whereIn over a subquery that matches nothing' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->whereIn('role', []);
+                },
+            ),
+        ];
+        yield 'whereNotIn over a subquery with an empty NOT IN' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereNotIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->whereNotIn('role', []);
+                },
+            ),
+        ];
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('narrowingWrites')]
+    public function testDeleteAllowsConditionsThatOnlyNarrowIt(Closure $apply): void
+    {
+        try {
+            $apply($this->builder->table('product'))->delete();
+            $this->fail('The unit-test connection cannot reach a database.');
+        } catch (InvalidArgumentException $e) {
+            $this->fail('Refused a narrowing condition: ' . $e->getMessage());
+        } catch (DatabaseException) {
+            // Reached the database layer: the statement was accepted
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    // =========================================================================
+    // RAW WHERE CLAUSES ARE PARENTHESIZED
+    // =========================================================================
+
+    public function testWhereRawIsParenthesizedSoItCannotEscapePrecedingConditions(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->where('tenant_id', 7)
+            ->whereRaw('product_active = 1 OR product_featured = 1')
+            ->toSql();
+
+        $this->assertStringEndsWith('WHERE `tenant_id` = ? AND (product_active = 1 OR product_featured = 1)', $sql);
+    }
+
+    public function testOrWhereRawIsParenthesized(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->where('tenant_id', 7)
+            ->orWhereRaw('a = 1 AND b = 2')
+            ->toSql();
+
+        $this->assertStringEndsWith('WHERE `tenant_id` = ? OR (a = 1 AND b = 2)', $sql);
+    }
+
+    public function testWhereRawInsideNestedGroupIsParenthesized(): void
+    {
+        $sql = $this->builder
+            ->table('product')
+            ->where('tenant_id', 7)
+            ->where(static function (QueryBuilder $q): void {
+                $q->whereRaw('a = 1 OR b = 2')->where('c', 3);
+            })
+            ->toSql();
+
+        $this->assertStringEndsWith('WHERE `tenant_id` = ? AND ((a = 1 OR b = 2) AND `c` = ?)', $sql);
+    }
+
+    // =========================================================================
+    // NESTED GROUPS CARRY CONDITIONS ONLY
+    // =========================================================================
+
+    /**
+     * Clauses a where() closure group cannot carry: the group compiles its conditions only
+     *
+     * @return iterable<string, array{Closure(QueryBuilder): mixed}>
+     */
+    public static function clausesIgnoredInNestedGroups(): iterable
+    {
+        yield 'join' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->join('category', 'a.id', 'b.id')->where('a', 1),
+        ];
+        yield 'limit' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('a', 1)->limit(10)];
+        yield 'offset' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('a', 1)->offset(10)];
+        yield 'orderBy' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('a', 1)->orderBy('a')];
+        yield 'groupBy' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('a', 1)->groupBy('a')];
+        yield 'distinct' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('a', 1)->distinct()];
+        yield 'select' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('a', 1)->select('a')];
+        yield 'table' => [static fn (QueryBuilder $q): QueryBuilder => $q->table('other')->where('a', 1)];
+        yield 'union' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->where('a', 1)->union($q->newQuery()->table('x')),
+        ];
+    }
+
+    /**
+     * @param Closure(QueryBuilder): mixed $apply
+     */
+    #[DataProvider('clausesIgnoredInNestedGroups')]
+    public function testWhereClosureRejectsClausesItWouldDrop(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where(static function (QueryBuilder $q) use ($apply): void {
+            $apply($q);
+        });
+    }
+
+    /**
+     * @param Closure(QueryBuilder): mixed $apply
+     */
+    #[DataProvider('clausesIgnoredInNestedGroups')]
+    public function testOrWhereClosureRejectsClausesItWouldDrop(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('product')->where('b', 2)->orWhere(static function (QueryBuilder $q) use ($apply): void {
+            $apply($q);
+        });
+    }
+
+    // =========================================================================
+    // SUBQUERY UNIONS AND UNFILTERED SUBQUERIES IN WRITES
+    // =========================================================================
+
+    /**
+     * @return iterable<string, array{Closure(QueryBuilder): QueryBuilder}>
+     */
+    public static function subqueryFormsThatWidenWrites(): iterable
+    {
+        yield 'empty NOT IN in a union branch of an IN subquery' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->where('role', 'admin')->union(
+                        $sub->newQuery()->table('grant')->select('product_id')->whereNotIn('role', []),
+                    );
+                },
+            ),
+        ];
+        yield 'empty NOT IN in a union branch of an EXISTS subquery' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereExists(
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->where('role', 'admin')->unionAll(
+                        $sub->newQuery()->table('grant')->whereNotIn('role', []),
+                    );
+                },
+            ),
+        ];
+        yield 'whereExists over an unfiltered table' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereExists(
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->when(false, static fn (QueryBuilder $w): QueryBuilder => $w->where('a', 1));
+                },
+            ),
+        ];
+        yield 'whereIn over an unfiltered table' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('product')->select('product_id');
+                },
+            ),
+        ];
+        yield 'unfiltered union branch of a whereIn subquery' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->where('role', 'admin')->union(
+                        $sub->newQuery()->table('product')->select('product_id'),
+                    );
+                },
+            ),
+        ];
+        yield 'unfiltered union branch of a whereExists subquery' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->whereExists(
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->where('role', 'admin')->unionAll(
+                        $sub->newQuery()->table('grant')->unionAll(
+                            $sub->newQuery()->table('grant')->where('role', 'staff'),
+                        ),
+                    );
+                },
+            ),
+        ];
+        yield 'orWhereExists over an unfiltered table in a nested group' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->where(
+                static function (QueryBuilder $group): void {
+                    $group->where('a', 1)->orWhereExists(static function (QueryBuilder $sub): void {
+                        $sub->table('grant');
+                    });
+                },
+            ),
+        ];
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('subqueryFormsThatWidenWrites')]
+    public function testDeleteRefusesSubqueryFormsThatWidenIt(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $apply($this->builder->table('product')->where('product_active', 0))->delete();
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('subqueryFormsThatWidenWrites')]
+    public function testUpdateRefusesSubqueryFormsThatWidenIt(Closure $apply): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $apply($this->builder->table('product')->where('product_active', 0))->update(['product_stock' => 0]);
+    }
+
+    public function testDeleteAllowsUnfilteredNotExistsSubquery(): void
+    {
+        try {
+            $this->builder->table('product')->whereNotExists(static function (QueryBuilder $sub): void {
+                $sub->table('grant');
+            })->delete();
+            $this->fail('The unit-test connection cannot reach a database.');
+        } catch (InvalidArgumentException $e) {
+            $this->fail('Refused a narrowing condition: ' . $e->getMessage());
+        } catch (DatabaseException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    // =========================================================================
+    // NULL COMPARISONS
+    // =========================================================================
+
+    /**
+     * @return iterable<string, array{Closure(QueryBuilder): QueryBuilder, string}>
+     */
+    public static function nullComparisons(): iterable
+    {
+        yield '!= null' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('x', '!=', null), '`x` IS NOT NULL'];
+        yield '<> null' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('x', '<>', null), '`x` IS NOT NULL'];
+        yield '= null' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('x', '=', null), '`x` IS NULL'];
+        yield 'two-argument null' => [static fn (QueryBuilder $q): QueryBuilder => $q->where('x', null), '`x` IS NULL'];
+        yield 'array null' => [static fn (QueryBuilder $q): QueryBuilder => $q->where(['x' => null]), '`x` IS NULL'];
+        yield 'list != null' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->where([['x', '!=', null]]),
+            '`x` IS NOT NULL',
+        ];
+        yield 'orWhere != null' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->where('y', 1)->orWhere('x', '!=', null),
+            '`y` = ? OR `x` IS NOT NULL',
+        ];
+        yield '<=> null keeps null-safe comparison' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->where('x', '<=>', null),
+            '`x` <=> ?',
+        ];
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $apply
+     */
+    #[DataProvider('nullComparisons')]
+    public function testNullComparisonsCompileToNullChecks(Closure $apply, string $expected): void
+    {
+        $sql = $apply($this->builder->table('t'))->toSql();
+
+        $this->assertStringEndsWith('WHERE ' . $expected, $sql);
+    }
+
+    public function testNotEqualNullBindsNoOperatorAsValue(): void
+    {
+        $builder = $this->builder->table('t')->where('x', '!=', null);
+        $builder->toSql();
+
+        $this->assertNotContains('!=', $builder->getBindings());
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function operatorsWithoutNullMeaning(): iterable
+    {
+        yield '>' => ['>'];
+        yield 'LIKE' => ['LIKE'];
+        yield '<=' => ['<='];
+    }
+
+    #[DataProvider('operatorsWithoutNullMeaning')]
+    public function testOrderingOperatorAgainstNullThrows(string $operator): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('t')->where('x', $operator, null);
+    }
+
+    public function testWhereWithColumnOnlyThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->table('t')->where('x');
+    }
+
+    // =========================================================================
+    // first() AND count() RESTORE STATE
+    // =========================================================================
+
+    public function testFirstRestoresLimitWhenTheQueryFails(): void
+    {
+        $builder = $this->builder->table('product')->where('a', 1);
+
+        try {
+            $builder->first();
+            $this->fail('The unit-test connection cannot reach a database.');
+        } catch (DatabaseException) {
+            // expected
+        }
+
+        $this->assertStringNotContainsString('LIMIT', $builder->toSql());
+    }
+
+    public function testCountRestoresColumnsAndLimitWhenTheQueryFails(): void
+    {
+        $builder = $this->builder->table('product')->select('product_id')->where('a', 1);
+
+        try {
+            $builder->count();
+            $this->fail('The unit-test connection cannot reach a database.');
+        } catch (DatabaseException) {
+            // expected
+        }
+
+        $this->assertStringStartsWith('SELECT `product_id` FROM', $builder->toSql());
+        $this->assertStringNotContainsString('LIMIT', $builder->toSql());
+    }
+
+    public function testDeleteAllowsUnfilteredUnionBranchUnderNotIn(): void
+    {
+        try {
+            $this->builder->table('product')->where('product_active', 0)->whereNotIn(
+                'product_id',
+                static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('product_id')->where('role', 'admin')->union(
+                        $sub->newQuery()->table('product_lock')->select('product_id'),
+                    );
+                },
+            )->delete();
+            $this->fail('The unit-test connection cannot reach a database.');
+        } catch (InvalidArgumentException $e) {
+            $this->fail('Refused a narrowing condition: ' . $e->getMessage());
+        } catch (DatabaseException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    // =========================================================================
+    // BINDINGS IN SQL ORDER
+    // =========================================================================
+
+    /**
+     * @return iterable<string, array{Closure(QueryBuilder): QueryBuilder, list<mixed>}>
+     */
+    public static function queriesWithBindingsBeyondWhere(): iterable
+    {
+        yield 'join binding' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->table('product')
+                ->join('stock', static function (JoinClause $join): void {
+                    $join->on('stock.product_id', '=', 'product.product_id')->where('stock.warehouse', 7);
+                })
+                ->where('product_active', 1),
+            [7, 1],
+        ];
+        yield 'union binding' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->table('product')->select('product_id')
+                ->where('product_active', 1)
+                ->union($q->newQuery()->table('archive')->select('product_id')->where('archived_by', 'ops')),
+            [1, 'ops'],
+        ];
+        yield 'selectSub binding' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->table('product')
+                ->selectSub(static function (QueryBuilder $sub): void {
+                    $sub->table('stock')->selectRaw('COUNT(*)')->where('stock.warehouse', 9);
+                }, 'stock_count')
+                ->where('product_active', 1),
+            [9, 1],
+        ];
+        yield 'union and join bindings of a whereIn subquery' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->table('product')
+                ->where('product_active', 1)
+                ->whereIn('product_id', static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->select('grant.product_id')
+                        ->join('role', static function (JoinClause $join): void {
+                            $join->on('role.role_id', '=', 'grant.role_id')->where('role.name', 'admin');
+                        })
+                        ->where('grant.level', 2)
+                        ->union($sub->newQuery()->table('owner')->select('product_id')->where('user_id', 3));
+                })
+                ->where('product_stock', '>', 4),
+            [1, 'admin', 2, 3, 4],
+        ];
+        yield 'union binding of a whereExists subquery' => [
+            static fn (QueryBuilder $q): QueryBuilder => $q->table('product')
+                ->whereExists(static function (QueryBuilder $sub): void {
+                    $sub->table('grant')->where('role', 'admin')
+                        ->unionAll($sub->newQuery()->table('owner')->where('user_id', 3));
+                })
+                ->where('product_active', 1),
+            ['admin', 3, 1],
+        ];
+    }
+
+    /**
+     * @param Closure(QueryBuilder): QueryBuilder $build
+     * @param list<mixed> $expected
+     */
+    #[DataProvider('queriesWithBindingsBeyondWhere')]
+    public function testBindingsCoverEveryPlaceholderInSqlOrder(Closure $build, array $expected): void
+    {
+        $builder = $build($this->builder);
+        $sql = $builder->toSql();
+
+        $this->assertSame($expected, $builder->getBindings());
+        $this->assertSame(substr_count($sql, '?'), count($builder->getBindings()));
+    }
+
+    public function testGetBindingsWithoutTableThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->builder->where('product_active', 1)->getBindings();
+    }
+
+    // =========================================================================
+    // REFUSAL MESSAGES POINT AT THE INPUT FIRST
+    // =========================================================================
+
+    public function testNullComparisonMessageAsksToCheckTheValueFirst(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/never matches\. Check where the value comes from first/');
+
+        $this->builder->table('product')->where('product_stock', '>', null);
+    }
+
+    public function testEmptyClosureMessageAsksToCheckTheInputFirst(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Check the input that should have produced it first/');
+
+        $this->builder->table('product')->where(static function (QueryBuilder $group): void {
+            $group->when(false, static fn (QueryBuilder $w): QueryBuilder => $w->where('a', 1));
+        });
+    }
+
+    public function testEmptyNotInMessageAsksToCheckTheListFirst(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Check why the list is empty first/');
+
+        $this->builder->table('product')->whereNotIn('product_id', [])->delete();
+    }
+
+    public function testUnfilteredSubqueryMessageAsksToCheckTheConditionFirst(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Check why the subquery has no condition first/');
+
+        $this->builder->table('product')->whereExists(static function (QueryBuilder $sub): void {
+            $sub->table('grant');
+        })->delete();
     }
 }

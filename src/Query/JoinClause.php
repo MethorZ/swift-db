@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Query;
 
+use InvalidArgumentException;
+
 /**
  * Join clause builder for complex join conditions
+ *
+ * The join type and operators are validated against allowlists; table and column names are validated and quoted
+ * when the query builder compiles the join.
  */
 final class JoinClause
 {
@@ -23,9 +28,12 @@ final class JoinClause
      */
     private array $bindings = [];
 
+    /**
+     * @throws InvalidArgumentException When the join type is not INNER, LEFT or RIGHT
+     */
     public function __construct(string $type, string $table)
     {
-        $this->type = $type;
+        $this->type = Grammar::joinType($type);
         $this->table = $table;
     }
 
@@ -38,7 +46,7 @@ final class JoinClause
             $second = $operatorOrSecond;
             $operator = '=';
         } else {
-            $operator = $operatorOrSecond;
+            $operator = Grammar::operator($operatorOrSecond);
         }
 
         $this->conditions[] = [
@@ -61,7 +69,7 @@ final class JoinClause
             $second = $operatorOrSecond;
             $operator = '=';
         } else {
-            $operator = $operatorOrSecond;
+            $operator = Grammar::operator($operatorOrSecond);
         }
 
         $this->conditions[] = [
@@ -76,53 +84,23 @@ final class JoinClause
     }
 
     /**
-     * Add a WHERE condition to the join (column = value)
+     * Add a WHERE condition to the join (column = value; a null value gives IS NULL / IS NOT NULL)
+     *
+     * @throws InvalidArgumentException When no value is given or the operator has no meaning against NULL
      */
     public function where(string $column, mixed $operatorOrValue = null, mixed $value = null): self
     {
-        if ($value === null && $operatorOrValue !== null) {
-            $actualValue = $operatorOrValue;
-            $operator = '=';
-        } else {
-            $actualValue = $value;
-            $operator = is_string($operatorOrValue) ? $operatorOrValue : '=';
-        }
-
-        $this->conditions[] = [
-            'type' => 'AND',
-            'first' => $column,
-            'operator' => $operator,
-            'second' => null,
-            'isColumn' => false,
-        ];
-        $this->bindings[] = $actualValue;
-
-        return $this;
+        return $this->addWhere('AND', $column, func_num_args(), $operatorOrValue, $value);
     }
 
     /**
      * Add an OR WHERE condition to the join
+     *
+     * @throws InvalidArgumentException When no value is given or the operator has no meaning against NULL
      */
     public function orWhere(string $column, mixed $operatorOrValue = null, mixed $value = null): self
     {
-        if ($value === null && $operatorOrValue !== null) {
-            $actualValue = $operatorOrValue;
-            $operator = '=';
-        } else {
-            $actualValue = $value;
-            $operator = is_string($operatorOrValue) ? $operatorOrValue : '=';
-        }
-
-        $this->conditions[] = [
-            'type' => 'OR',
-            'first' => $column,
-            'operator' => $operator,
-            'second' => null,
-            'isColumn' => false,
-        ];
-        $this->bindings[] = $actualValue;
-
-        return $this;
+        return $this->addWhere('OR', $column, func_num_args(), $operatorOrValue, $value);
     }
 
     /**
@@ -191,5 +169,64 @@ final class JoinClause
     public function getBindings(): array
     {
         return $this->bindings;
+    }
+
+    /**
+     * Add a value condition; a NULL value becomes IS NULL / IS NOT NULL
+     *
+     * @throws InvalidArgumentException When no value is given or the operator has no meaning against NULL
+     */
+    private function addWhere(
+        string $type,
+        string $column,
+        int $argumentCount,
+        mixed $operatorOrValue,
+        mixed $value,
+    ): self {
+        if ($argumentCount < 2) {
+            throw new InvalidArgumentException(sprintf('Join where(\'%s\') needs a value to compare with.', $column));
+        }
+
+        if ($argumentCount === 2) {
+            $operator = '=';
+            $value = $operatorOrValue;
+        } elseif (is_string($operatorOrValue)) {
+            $operator = Grammar::operator($operatorOrValue);
+        } else {
+            throw new InvalidArgumentException('The join where() operator must be a string such as \'=\' or \'>\'.');
+        }
+
+        if ($value === null && $operator !== '<=>') {
+            if (!in_array($operator, ['=', '!=', '<>'], true)) {
+                throw new InvalidArgumentException(sprintf(
+                    'Join where(\'%s\', \'%s\', null) compares with NULL, which never matches. Check where the'
+                    . ' value comes from first: a missing filter value should stop the query, not widen it. Use'
+                    . ' whereNull()/whereNotNull() only to test the column for NULL on purpose.',
+                    $column,
+                    $operator,
+                ));
+            }
+
+            $this->conditions[] = [
+                'type' => $type,
+                'first' => $column,
+                'operator' => $operator === '=' ? 'IS NULL' : 'IS NOT NULL',
+                'second' => null,
+                'isColumn' => false,
+            ];
+
+            return $this;
+        }
+
+        $this->conditions[] = [
+            'type' => $type,
+            'first' => $column,
+            'operator' => $operator,
+            'second' => null,
+            'isColumn' => false,
+        ];
+        $this->bindings[] = $value;
+
+        return $this;
     }
 }

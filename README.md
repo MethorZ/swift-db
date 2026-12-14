@@ -35,6 +35,7 @@ return [
     'database' => [
         'connections' => [
             'default' => [
+                // Always set charset=utf8mb4: big5, cp932, gb18030, gbk and sjis are rejected (unsafe quoting)
                 'dsn' => 'mysql:host=localhost;dbname=myapp;charset=utf8mb4',
                 'username' => 'root',
                 'password' => '',
@@ -49,6 +50,7 @@ return [
         'read_from' => 'replica',  // Optional: route reads to replica
         'write_to' => 'default',   // Optional: route writes to master
         'cache_dir' => 'data/cache/database',  // Optional: for reflection cache
+        'log_query_parameters' => false,  // Optional: QueryLogger records bound values (default: redacted)
     ],
 ];
 ```
@@ -452,6 +454,34 @@ Base class for all repositories.
 
 Fluent query builder for MySQL with Laravel-style syntax.
 
+#### Identifier safety
+
+Every argument that names a table, column or alias, every operator, every sort direction and every join type is
+validated and quoted; it can never change the structure of the statement.
+
+- Identifiers: `name`, `table.column`, `schema.table.column`, `*` and `table.*` (where a column list allows it),
+  and aliases written as `name AS alias` or `name alias` in `select()`, `table()` and joins. Names may already be
+  backtick-quoted. Everything else (functions, parentheses, quotes, comments, semicolons) throws
+  `InvalidArgumentException`.
+- Operators: `=`, `<`, `>`, `<=`, `>=`, `<>`, `!=`, `<=>`, `LIKE`, `NOT LIKE`, `REGEXP`, `NOT REGEXP`, `RLIKE`,
+  `NOT RLIKE` (case-insensitive). Directions: `ASC`, `DESC`. Join types: `INNER`, `LEFT`, `RIGHT`.
+- Nothing is dropped silently: an empty condition array, a malformed or numeric-keyed entry (`['5' => 'x']`
+  becomes the integer key `5` in PHP) and a `where()` closure without conditions throw. `update()`/`delete()`
+  refuse an empty `whereNotIn()` list, which would match every row, and the same in subqueries (an empty
+  `whereIn()` inside a `whereNotIn()`/`whereNotExists()` subquery excludes nothing).
+- `update()`/`delete()` throw when `join()`, `limit()`, `offset()`, `orderBy()`, `groupBy()`, `union()`,
+  `distinct()` or `select()` is set: the statements cannot carry these clauses, and ignoring them would change which
+  rows are written. Select the keys first and write with `whereIn()`.
+- `whereRaw()`/`orWhereRaw()` conditions are wrapped in parentheses, so an `OR` inside them stays inside.
+- A `where()` closure holds conditions only: a join, limit, order, grouping, union, select or table inside it
+  throws. In `update()`/`delete()`, a `whereExists()`/`whereIn()` subquery without conditions throws.
+- Connections must use an ASCII-safe character set such as `utf8mb4`: `big5`, `cp932`, `gb18030`, `gbk` and
+  `sjis` are rejected, because a backtick can be part of a multi-byte character there.
+- SQL expressions go through the explicit raw methods: `selectRaw()`, `whereRaw()`/`orWhereRaw()`, `orderByRaw()`
+  and `groupByRaw()`. Their SQL is inserted verbatim: never put user input into it, bind values with `?` instead.
+
+See [UPGRADE.md](UPGRADE.md) for migrating code that passed expressions to the identifier methods.
+
 #### Basic Methods
 
 | Method | Description |
@@ -461,15 +491,15 @@ Fluent query builder for MySQL with Laravel-style syntax.
 | `select(array\|string $columns): self` | Set columns to select |
 | `addSelect(string ...$columns): self` | Add columns |
 | `selectSub(Closure $callback, string $as): self` | Add subquery column |
-| `selectRaw(string $expression): self` | Add raw select |
+| `selectRaw(string $expression): self` | Add raw select (SQL verbatim, never user input) |
 | `distinct(): self` | Select distinct rows |
 
 #### WHERE Clauses (Laravel-style)
 
 | Method | Description |
 |--------|-------------|
-| `where($column, $value)` | Implicit '=' operator |
-| `where($column, $operator, $value)` | Explicit operator |
+| `where($column, $value)` | Implicit '=' operator (`null` gives IS NULL) |
+| `where($column, $operator, $value)` | Explicit operator (`=`/`!=`/`<>` with `null` give IS NULL/IS NOT NULL) |
 | `where(['col' => $val, ...])` | Array of conditions |
 | `where(Closure $callback)` | Nested conditions |
 | `orWhere(...)` | OR variant of where() |
@@ -514,7 +544,9 @@ Fluent query builder for MySQL with Laravel-style syntax.
 | `orderBy(['col' => 'dir', ...])` | Multiple columns |
 | `orderByAsc($column)` | ORDER BY ASC |
 | `orderByDesc($column)` | ORDER BY DESC |
+| `orderByRaw(string $expression)` | ORDER BY raw SQL (verbatim, never user input) |
 | `groupBy($columns)` | GROUP BY |
+| `groupByRaw(string $expression)` | GROUP BY raw SQL (verbatim, never user input) |
 | `limit($n)` / `take($n)` | Set LIMIT |
 | `offset($n)` / `skip($n)` | Set OFFSET |
 
@@ -542,11 +574,11 @@ Fluent query builder for MySQL with Laravel-style syntax.
 | `count(): int` | COUNT query |
 | `exists(): bool` | Check existence |
 | `doesntExist(): bool` | Check non-existence |
-| `update(array $values): int` | UPDATE query |
-| `delete(): int` | DELETE query |
+| `update(array $values): int` | UPDATE query (WHERE only: throws if joins, limit, order etc. are set) |
+| `delete(): int` | DELETE query (WHERE only: throws if joins, limit, order etc. are set) |
 | `insert(array $values): bool` | INSERT query |
 | `toSql(): string` | Get SQL string |
-| `getBindings(): array` | Get bindings |
+| `getBindings(): array` | Bindings of `toSql()` in placeholder order |
 | `paginate(int $perPage, int $page): PaginatedResult` | Paginate results |
 
 #### Query Builder Examples
@@ -685,7 +717,7 @@ $rows = $this->query()
     ->get();
 
 // OR RAW - Complex business logic
-// WHERE margin > 20 OR (price * discount_multiplier) < cost
+// WHERE ((price - cost) / price > ?) OR (price * ? < cost): each raw condition is parenthesized
 $rows = $this->query()
     ->whereRaw('(product_price - product_cost) / product_price > ?', [0.2])
     ->orWhereRaw('product_price * ? < product_cost', [0.8])
@@ -760,7 +792,7 @@ INSERT ... ON DUPLICATE KEY UPDATE (extends BulkInsert).
 | Method | Description |
 |--------|-------------|
 | `onDuplicateKeyUpdate(array $columns): self` | Set columns to update |
-| `updateColumn(string $col, string $expr): self` | Custom update expression |
+| `updateColumn(string $col, string $expr): self` | Custom update expression (raw SQL, never user input) |
 | `incrementOnDuplicate(string $column): self` | Increment column on duplicate |
 | `touchUpdatedOnDuplicate(string $col): self` | Update timestamp on duplicate |
 | *(inherits all BulkInsert methods)* | |
@@ -832,6 +864,11 @@ use MethorZ\SwiftDb\Query\QueryLogger;
 // Create with PSR-3 logger (optional)
 $logger = new QueryLogger($psrLogger);
 
+// Bound parameters are recorded as '[REDACTED]' by default (passwords, tokens, personal data).
+// Opt in explicitly, for example in a development environment:
+$debugLogger = new QueryLogger($psrLogger, logParameters: true);
+// With ConfigProvider: 'database' => ['log_query_parameters' => true]
+
 // Pass to repository/query builder
 $repository = new ProductRepository($connection, $logger);
 
@@ -898,7 +935,7 @@ $cache->clear();
 
 - PHP 8.4 (>= 8.4.28), PHP 8.5 (>= 8.5.13) or PHP 8.6
 - PDO with MySQL driver
-- MySQL 8.0+
+- MySQL 8.0+ (MySQL 8.0 reached end of life in April 2026; use 8.4 LTS)
 - Docker (for integration tests)
 
 ## Contributing

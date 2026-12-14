@@ -95,7 +95,7 @@ final class ConfigProviderTest extends TestCase
         $logger = new NullLogger();
         $container = $this->createStub(ContainerInterface::class);
         $container->method('has')
-            ->willReturnMap([[LoggerInterface::class, true]]);
+            ->willReturnMap([[LoggerInterface::class, true], ['config', false]]);
         $container->method('get')
             ->willReturnMap([[LoggerInterface::class, $logger]]);
 
@@ -115,7 +115,7 @@ final class ConfigProviderTest extends TestCase
 
         $container = $this->createStub(ContainerInterface::class);
         $container->method('has')
-            ->willReturnMap([[LoggerInterface::class, false]]);
+            ->willReturnMap([[LoggerInterface::class, false], ['config', false]]);
 
         $result = $factory($container);
 
@@ -133,13 +133,40 @@ final class ConfigProviderTest extends TestCase
 
         $container = $this->createStub(ContainerInterface::class);
         $container->method('has')
-            ->willReturnMap([[LoggerInterface::class, true]]);
+            ->willReturnMap([[LoggerInterface::class, true], ['config', false]]);
         $container->method('get')
             ->willReturnMap([[LoggerInterface::class, 'not a logger']]);
 
         $result = $factory($container);
 
         $this->assertInstanceOf(QueryLogger::class, $result);
+    }
+
+    public function testQueryLoggerFactoryRedactsParametersByDefault(): void
+    {
+        $result = $this->createQueryLoggerFromConfig(['database' => []]);
+
+        $result->log('SELECT * FROM user WHERE user_password = ?', ['secret'], 0.001);
+
+        $this->assertSame(['[REDACTED]'], $result->getQueries()[0]['params']);
+    }
+
+    public function testQueryLoggerFactoryLogsParametersWhenOptedIn(): void
+    {
+        $result = $this->createQueryLoggerFromConfig(['database' => ['log_query_parameters' => true]]);
+
+        $result->log('SELECT * FROM user WHERE user_id = ?', [7], 0.001);
+
+        $this->assertSame([7], $result->getQueries()[0]['params']);
+    }
+
+    public function testQueryLoggerFactoryIgnoresNonBooleanOptIn(): void
+    {
+        $result = $this->createQueryLoggerFromConfig(['database' => ['log_query_parameters' => 'yes']]);
+
+        $result->log('SELECT * FROM user WHERE user_id = ?', [7], 0.001);
+
+        $this->assertSame(['[REDACTED]'], $result->getQueries()[0]['params']);
     }
 
     public function testMappingCacheFactoryCreatesInstanceWithCacheDir(): void
@@ -202,5 +229,28 @@ final class ConfigProviderTest extends TestCase
         $result = $factory($container);
 
         $this->assertInstanceOf(MappingCache::class, $result);
+    }
+
+    /**
+     * @param array<string, mixed> $config
+     */
+    private function createQueryLoggerFromConfig(array $config): QueryLogger
+    {
+        $dependencies = new ConfigProvider()->getDependencies();
+
+        /** @var array<string, callable> $factories */
+        $factories = $dependencies['factories'];
+        $factory = $factories[QueryLogger::class];
+
+        $container = $this->createStub(ContainerInterface::class);
+        $container->method('has')
+            ->willReturnMap([[LoggerInterface::class, false], ['config', true]]);
+        $container->method('get')
+            ->willReturnMap([['config', $config]]);
+
+        $result = $factory($container);
+        $this->assertInstanceOf(QueryLogger::class, $result);
+
+        return $result;
     }
 }

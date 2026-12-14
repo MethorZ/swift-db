@@ -14,7 +14,8 @@ use PDOException;
  * Outside a transaction only clear reads are repeated after a lost reply; everything else is sent once. A
  * statement that failed while it was prepared (dead session) was not executed and may still be repeated.
  *
- * The session is killed while the statement runs by a MySQL event (its own session).
+ * The session is killed while the statement runs by a MySQL event (its own session). The event kills only once the
+ * statement waits at a known point (a lock the test holds, or SLEEP()), so the kill never lands before the write.
  */
 final class ReadRetryIntegrationTest extends IntegrationTestCase
 {
@@ -23,6 +24,11 @@ final class ReadRetryIntegrationTest extends IntegrationTestCase
     private const PROBE_PROCEDURE = 'swiftdb_retry_probe_write';
 
     private const EVENT = 'swiftdb_retry_probe_kill';
+
+    /**
+     * Held by the admin session: the statement under test blocks on it after its write until it is killed
+     */
+    private const HOLD_LOCK = 'swiftdb_retry_probe_hold';
 
     private PDO $admin;
 
@@ -36,13 +42,15 @@ final class ReadRetryIntegrationTest extends IntegrationTestCase
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         ]);
         $this->dropProbe();
+        $this->holdLock();
         $this->admin->exec(
             'CREATE TABLE ' . self::PROBE_TABLE
             . ' (id INT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(20)) ENGINE=InnoDB',
         );
         $this->admin->exec(
             'CREATE PROCEDURE ' . self::PROBE_PROCEDURE . '() BEGIN '
-            . 'INSERT INTO ' . self::PROBE_TABLE . " (note) VALUES ('once'); SELECT SLEEP(4) AS slept; END",
+            . 'INSERT INTO ' . self::PROBE_TABLE . " (note) VALUES ('once'); "
+            . "SELECT GET_LOCK('" . self::HOLD_LOCK . "', 30) AS held; END",
         );
         $this->victim = new Connection(
             new ConnectionConfig($this->dsn(), $this->username(), $this->password()),
@@ -53,6 +61,7 @@ final class ReadRetryIntegrationTest extends IntegrationTestCase
     protected function tearDown(): void
     {
         $this->victim->disconnect();
+        $this->admin->exec("DO RELEASE_LOCK('" . self::HOLD_LOCK . "')");
         $this->dropProbe();
 
         parent::tearDown();
@@ -60,7 +69,7 @@ final class ReadRetryIntegrationTest extends IntegrationTestCase
 
     public function testWriteThroughQueryIsNotRepeatedAfterALostReply(): void
     {
-        $this->killDuringNextStatement();
+        $this->killWhenWaiting('User lock');
 
         $this->expectLostConnection(fn (): mixed => $this->victim->query('CALL ' . self::PROBE_PROCEDURE . '()'));
 
@@ -69,7 +78,7 @@ final class ReadRetryIntegrationTest extends IntegrationTestCase
 
     public function testWriteThroughFetchOneIsNotRepeatedAfterALostReply(): void
     {
-        $this->killDuringNextStatement();
+        $this->killWhenWaiting('User lock');
 
         $this->expectLostConnection(fn (): mixed => $this->victim->fetchOne('CALL ' . self::PROBE_PROCEDURE . '()'));
 
@@ -78,28 +87,28 @@ final class ReadRetryIntegrationTest extends IntegrationTestCase
 
     public function testSelectWithALockFunctionIsNotRepeatedAfterALostReply(): void
     {
-        $this->killDuringNextStatement();
-        $started = microtime(true);
+        $this->killWhenWaiting('User lock');
 
-        $this->expectLostConnection(
-            fn (): mixed => $this->victim->fetchOne("SELECT GET_LOCK('swiftdb_retry', 0) AS got, SLEEP(4) AS slept"),
-        );
-
-        self::assertLessThan(3.5, microtime(true) - $started, 'Not run a second time');
+        // A repeated statement would take the first lock on the new session, wait out the held one and return a row
+        $this->expectLostConnection(fn (): mixed => $this->victim->fetchOne(
+            "SELECT GET_LOCK('swiftdb_retry', 0) AS got, GET_LOCK('" . self::HOLD_LOCK . "', 30) AS held",
+        ));
     }
 
     public function testPlainSelectIsStillRepeatedAfterALostReply(): void
     {
-        $this->killDuringNextStatement();
+        $this->killWhenWaiting('User sleep');
+        $generation = $this->victim->getSessionGeneration();
 
         self::assertSame(['slept' => 0], $this->victim->fetchOne('SELECT SLEEP(3) AS slept'));
+        self::assertGreaterThan($generation, $this->victim->getSessionGeneration(), 'Killed, then run again');
     }
 
     public function testStatementThatFailedWhilePreparingIsStillRepeated(): void
     {
-        $this->victim->getPdo();
-        $this->admin->exec('KILL ' . $this->victimSessionId());
-        usleep(300000);
+        $sessionId = $this->victimSessionId();
+        $this->admin->exec('KILL ' . $sessionId);
+        $this->awaitSessionEnd($this->admin, $sessionId);
 
         $row = $this->victim->fetchOne("SELECT GET_LOCK('swiftdb_retry_idle', 0) AS got");
 
@@ -107,12 +116,16 @@ final class ReadRetryIntegrationTest extends IntegrationTestCase
         $this->victim->fetchOne("SELECT RELEASE_LOCK('swiftdb_retry_idle') AS released");
     }
 
-    private function killDuringNextStatement(): void
+    private function killWhenWaiting(string $state): void
     {
-        $this->admin->exec(
-            'CREATE EVENT ' . self::EVENT . ' ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 SECOND '
-            . 'ON COMPLETION NOT PRESERVE DO KILL ' . $this->victimSessionId(),
-        );
+        $this->armKillWhenWaiting($this->admin, self::EVENT, $this->victimSessionId(), [$state]);
+    }
+
+    private function holdLock(): void
+    {
+        $stmt = $this->admin->query("SELECT GET_LOCK('" . self::HOLD_LOCK . "', 0)");
+        self::assertNotFalse($stmt);
+        self::assertSame(1, (int) $stmt->fetchColumn(), 'The admin session holds the lock the statements wait on');
     }
 
     private function expectLostConnection(callable $action): void

@@ -6,7 +6,9 @@ namespace MethorZ\SwiftDb\Tests\Query;
 
 use MethorZ\SwiftDb\Query\QueryLogger;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
 use Psr\Log\NullLogger;
+use Stringable;
 
 final class QueryLoggerTest extends TestCase
 {
@@ -61,7 +63,7 @@ final class QueryLoggerTest extends TestCase
 
         $this->assertCount(1, $queries);
         $this->assertEquals('SELECT * FROM users WHERE id = ?', $queries[0]['sql']);
-        $this->assertEquals([1], $queries[0]['params']);
+        $this->assertEquals(['[REDACTED]'], $queries[0]['params']);
         $this->assertEquals(0.001, $queries[0]['duration']);
     }
 
@@ -165,5 +167,67 @@ final class QueryLoggerTest extends TestCase
         $logger->log('SELECT 1', [], 0.001);
 
         $this->assertEquals(1, $logger->getQueryCount());
+    }
+
+    public function testParametersAreRedactedByDefault(): void
+    {
+        $psrLogger = $this->createCapturingLogger();
+        $logger = new QueryLogger($psrLogger);
+
+        $logger->log(
+            'UPDATE user SET user_password = :password WHERE user_id = :id',
+            ['password' => 'hunter2-secret', 'id' => 7],
+            0.001,
+        );
+
+        $stored = $logger->getQueries()[0]['params'];
+        $this->assertSame(['password' => '[REDACTED]', 'id' => '[REDACTED]'], $stored);
+
+        $this->assertCount(1, $psrLogger->records);
+        $context = $psrLogger->records[0]['context'];
+        $this->assertSame(['password' => '[REDACTED]', 'id' => '[REDACTED]'], $context['params']);
+        $this->assertStringNotContainsString('hunter2-secret', (string) json_encode($psrLogger->records));
+        $this->assertStringNotContainsString('hunter2-secret', (string) json_encode($logger->getQueries()));
+    }
+
+    public function testParametersAreLoggedWhenExplicitlyEnabled(): void
+    {
+        $psrLogger = $this->createCapturingLogger();
+        $logger = new QueryLogger($psrLogger, logParameters: true);
+
+        $logger->log('SELECT * FROM user WHERE user_id = ?', [7], 0.001);
+
+        $this->assertSame([7], $logger->getQueries()[0]['params']);
+        $this->assertSame([7], $psrLogger->records[0]['context']['params']);
+    }
+
+    public function testEmptyParametersStayEmpty(): void
+    {
+        $psrLogger = $this->createCapturingLogger();
+        $logger = new QueryLogger($psrLogger);
+
+        $logger->log('SELECT 1', [], 0.001);
+
+        $this->assertSame([], $logger->getQueries()[0]['params']);
+        $this->assertSame([], $psrLogger->records[0]['context']['params']);
+    }
+
+    /**
+     * @return AbstractLogger&object{records: list<array{level: mixed, message: string, context: array<mixed>}>}
+     */
+    private function createCapturingLogger(): AbstractLogger
+    {
+        return new class extends AbstractLogger {
+            /** @var list<array{level: mixed, message: string, context: array<mixed>}> */
+            public array $records = [];
+
+            /**
+             * @param array<mixed> $context
+             */
+            public function log(mixed $level, string|Stringable $message, array $context = []): void
+            {
+                $this->records[] = ['level' => $level, 'message' => (string) $message, 'context' => $context];
+            }
+        };
     }
 }

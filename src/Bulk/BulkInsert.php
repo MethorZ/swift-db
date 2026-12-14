@@ -8,6 +8,7 @@ use DateTimeInterface;
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Entity\EntityInterface;
 use MethorZ\SwiftDb\Exception\QueryException;
+use MethorZ\SwiftDb\Query\Grammar;
 use MethorZ\SwiftDb\Query\QueryLogger;
 use PDOException;
 use Throwable;
@@ -157,14 +158,17 @@ class BulkInsert
 
     /**
      * Build the INSERT SQL
+     *
+     * The table and column names are quoted as single identifiers (backticks escaped), so a row key can never
+     * change the statement structure.
      */
     protected function buildSql(): string
     {
         $insert = $this->ignoreErrors ? 'INSERT IGNORE' : 'INSERT';
-        $columns = implode(', ', array_map(fn ($col) => "`{$col}`", $this->columns));
+        $columns = implode(', ', array_map(Grammar::quoteName(...), $this->columns));
         $values = implode(', ', $this->valueSets);
 
-        return "{$insert} INTO `{$this->table}` ({$columns}) VALUES {$values}";
+        return "{$insert} INTO " . Grammar::quoteName($this->table) . " ({$columns}) VALUES {$values}";
     }
 
     /**

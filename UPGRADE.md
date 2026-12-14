@@ -1,0 +1,170 @@
+# Upgrade Guide
+
+## 1.x to 2.0.0: identifier validation and safe writes
+
+Arguments that name tables, columns or aliases, and every operator, sort direction and join type, are now
+validated and quoted. Before, they were copied into the SQL statement, so a value taken from a request (for
+example a sort column or direction) could rewrite the statement. Invalid values now throw
+`InvalidArgumentException` before any SQL is built.
+
+### What still works unchanged
+
+```php
+$query->table('product')                       // also 'product AS p', 'product p', 'shop.product'
+    ->select(['product.*', 'product_name AS name', 'c.category_name'])
+    ->leftJoin('category AS c', 'c.category_id', '=', 'product.product_category_id')
+    ->where('product_price', '>=', 10)
+    ->where('product_name', 'like', 'Pro%')    // operators are case-insensitive
+    ->orderBy('product_name', 'desc')          // directions are case-insensitive
+    ->groupBy(['product.product_category_id'])
+    ->count('product.product_id');
+```
+
+Accepted forms:
+
+- Identifiers: `name`, `table.column`, `schema.table.column`, already backtick-quoted names (`` `order` ``),
+  `*` and `table.*` in column lists, aliases as `name AS alias` or `name alias` in `select()`, `table()` and joins.
+- Operators: `=`, `<`, `>`, `<=`, `>=`, `<>`, `!=`, `<=>`, `LIKE`, `NOT LIKE`, `REGEXP`, `NOT REGEXP`, `RLIKE`,
+  `NOT RLIKE`.
+- Directions: `ASC`, `DESC`. Join types: `INNER`, `LEFT`, `RIGHT`.
+
+### What now throws, and the replacement
+
+| Before | After |
+|--------|-------|
+| `select('COUNT(*) AS total')` | `selectRaw('COUNT(*) AS total')` |
+| `select(['id', 'SUM(qty) AS qty'])` | `select('id')->selectRaw('SUM(qty) AS qty')` |
+| `orderBy('FIELD(status, 2, 1)')` | `orderByRaw('FIELD(status, 2, 1)')` |
+| `orderBy('name', 'DESC NULLS LAST')` | `orderByRaw('name IS NULL, name DESC')` |
+| `groupBy('DATE(created_at)')` | `groupByRaw('DATE(created_at)')` |
+| `where('LOWER(name)', 'x')` | `whereRaw('LOWER(name) = ?', ['x'])` |
+| `where('price', 'IN', ...)` | `whereIn('price', [...])` |
+| `where('a', 'IS', null)` | `whereNull('a')` |
+
+The raw methods insert their SQL verbatim. Never build their SQL from user input; pass values as `?` bindings.
+Sort or filter columns chosen by a user should still be mapped through an allowlist in your application, so
+users cannot sort or filter by columns they should not see.
+
+### Conditions are never dropped
+
+Before, `where()`/`orWhere()` silently skipped input they could not use. A skipped condition widens a query,
+and an `update()` or `delete()` then affects more rows (up to the whole table). These now throw
+`InvalidArgumentException`:
+
+| Input | Why it was dropped | Replacement |
+|-------|--------------------|-------------|
+| `where(['5' => 'x'])` | PHP turns the key `'5'` into the integer `5`, read as a list entry | `where('5', 'x')` |
+| `where([['col']])`, `where([['col', '=', 1, 2]])`, `where(['col'])` | not `[column, value]` or `[column, operator, value]` | fix the entry |
+| `where([])` | adds no condition | skip the call |
+| `where(function ($q) {})` with no condition inside | adds no condition | only call it when it adds one |
+
+`update()` and `delete()` refuse a statement with an empty `whereNotIn()`/`orWhereNotIn()` list, because
+`NOT IN ()` matches every row. Leave the condition out explicitly when that is intended. SELECT queries keep
+the old meaning, and an empty `whereIn()` still matches nothing.
+
+The same check follows subqueries. Inside a `whereIn()`/`whereExists()` subquery an empty `whereNotIn()` is refused
+(it widens the subquery and therefore the write). Inside a `whereNotIn()`/`whereNotExists()` subquery an empty
+`whereIn()` or `limit(0)` is refused: the subquery returns no row, the exclusion excludes nothing and the write
+hits every row. The opposite cases only narrow the write and stay allowed.
+
+### UPDATE and DELETE reflect the whole builder
+
+`update()` and `delete()` write `UPDATE table SET ... WHERE ...` and `DELETE FROM table WHERE ...`. Clauses that
+these statements do not carry used to be dropped, so `join(...)->delete()` or `limit(1000)->delete()` affected
+every row matching the WHERE alone. They now throw `InvalidArgumentException` when any of `join()`/`leftJoin()`/
+`rightJoin()`, `limit()`, `offset()`, `orderBy()`/`orderByRaw()`, `groupBy()`/`groupByRaw()`, `union()`/`unionAll()`,
+`distinct()` or `select()`/`selectRaw()`/`addSelect()` is set.
+
+Select the affected keys first and write by key:
+
+```php
+$ids = array_column($repo->query()->select('product_id')->join(...)->where(...)->limit(1000)->get(), 'product_id');
+$repo->query()->whereIn('product_id', $ids)->delete();
+```
+
+or express the filter as a subquery condition: `whereIn('product_id', fn ($q) => $q->table(...)->select(...))`.
+
+Under the same rule, a `whereExists()` or `whereIn()` subquery without any condition is refused in a write:
+`EXISTS (SELECT * FROM grant)` is true for every row, and an unfiltered `IN` list is usually a `when()` branch that
+did not apply. When the full list is intended, say so with a condition such as `whereNotNull('product_id')`.
+`whereNotExists()`/`whereNotIn()` over an unfiltered table only narrow the write and stay allowed.
+
+### where() groups hold conditions only
+
+`where(function ($q) { ... })` and `orWhere(function ($q) { ... })` compile the conditions added inside the
+closure. `join()`, `limit()`, `offset()`, `orderBy()`, `groupBy()`, `union()`, `distinct()`, `select()` or a
+different `table()` inside the closure were dropped silently and now throw. Move such clauses to the outer query,
+or use a subquery with `whereIn()`/`whereExists()`.
+
+### NULL comparisons
+
+| Call | 1.x | 2.0.0 |
+|------|-----|-------|
+| `where('x', null)`, `where(['x' => null])` | `` `x` = NULL ``: never matches | `` `x` IS NULL `` |
+| `where('x', '=', null)` | `` `x` = '=' `` | `` `x` IS NULL `` |
+| `where('x', '!=', null)`, `where('x', '<>', null)` | `` `x` = '!=' `` / `` `x` = '<>' `` | `` `x` IS NOT NULL `` |
+| `where('x', '<=>', null)` | `` `x` = '<=>' `` | `` `x` <=> NULL `` |
+| `where('x', '>', null)` and other operators | `` `x` = '>' `` | throws |
+| `where('x')` | `` `x` = NULL `` | throws |
+
+Three arguments always mean column, operator, value: a wrapper that forwards `where($col, $valueOrOperator, null)`
+must pass two arguments when it means a value.
+
+**Check every write whose value can be `null`.** In 1.x these conditions matched no row or next to none (a row
+whose column held the literal string `=`, `!=` or `<>`), so the write did almost nothing. In 2.0.0 they match by
+NULL semantics:
+
+- `where('x', $maybeNull)->delete()` (and `'='`, `['x' => $maybeNull]`) now deletes every row where `x` is NULL.
+- `where('id', '!=', $maybeNull)->delete()` (and `'<>'`) now deletes every row with a non-NULL `id`, which is
+  usually the whole table.
+
+Where `null` means "no value supplied", stop before the write (throw or return early) instead of passing it on.
+
+### Raw conditions are parenthesized
+
+`whereRaw()`/`orWhereRaw()` SQL is now emitted in parentheses: `where('tenant_id', 1)->whereRaw('a = 1 OR b = 2')`
+produces `` WHERE `tenant_id` = ? AND (a = 1 OR b = 2) `` instead of letting the `OR` escape the tenant condition.
+Results change only for raw conditions with a top-level `OR` that relied on the old precedence; tests comparing SQL
+strings need new expectations.
+
+### getBindings() matches toSql()
+
+`getBindings()` now returns every binding of `toSql()` in placeholder order: `selectSub()` columns, join
+conditions, WHERE conditions (including unions and joins inside `whereIn()`/`whereExists()` subqueries) and
+`union()` branches. In 1.x it returned the WHERE bindings only, so a query with such bindings could not be run with
+`toSql()` plus `getBindings()` (parameter-count error); code that appended the missing bindings itself must stop
+doing so. Because it compiles the whole SELECT, `getBindings()` now throws `InvalidArgumentException` when no
+table is set: call `table()` first.
+
+### Connection character set
+
+`ConnectionConfig` throws when the DSN `charset` or `Pdo\Mysql::ATTR_INIT_COMMAND` selects `big5`, `cp932`,
+`gb18030`, `gbk` or `sjis`. In these character sets a backtick can be the second byte of a multi-byte character,
+so a quoted identifier could be closed early. Use `charset=utf8mb4` in the DSN, and do not switch the session
+character set later (`SET NAMES` through raw SQL), which SwiftDb cannot see.
+
+### Generated SQL
+
+Identifiers are now always quoted (`` `product`.`product_id` ``, `` `product` AS `p` ``), subquery aliases are
+written as `` ) AS `alias` ``, and operators and directions are upper-cased. Results are unchanged; only tests that
+compare SQL strings need new expectations.
+
+`BulkInsert`, `BulkUpsert` and `AbstractRepository` double embedded backticks in table and column names. Names
+that relied on unescaped backticks (for example a primary-key name containing SQL) no longer work.
+`BulkUpsert::updateColumn()` expressions remain raw SQL by design: use constant expressions only.
+
+### Query logging
+
+`QueryLogger` records `[REDACTED]` for every bound parameter (keys are kept). To log values, for example in
+development:
+
+```php
+$logger = new QueryLogger($psrLogger, logParameters: true);
+```
+
+or, with `ConfigProvider`, set `'database' => ['log_query_parameters' => true]` (only boolean `true` enables it).
+
+### Development database
+
+`docker-compose.yml` publishes MySQL on `127.0.0.1:33066` only. Clients on other hosts must use an SSH tunnel or
+their own override file.

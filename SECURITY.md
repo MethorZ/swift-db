@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.x     | :white_check_mark: |
+| 2.x     | :white_check_mark: |
+| 1.x     | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -72,7 +73,56 @@ $repository->query()
     ->get();
 ```
 
-#### 3. Connection Security
+#### 3. Identifiers, Operators and Sort Directions
+
+Table, column and alias names, operators, sort directions and join types cannot be bound as parameters. SwiftDb
+validates them against a strict grammar and allowlists and quotes identifiers with backticks, so a value such as
+`"name; DROP TABLE product"` or `"ASC, (SELECT ...)"` throws `InvalidArgumentException` instead of reaching
+the database:
+
+```php
+// Safe: invalid values throw, valid ones are quoted
+$repository->query()
+    ->orderBy($request->sortColumn, $request->sortDirection)
+    ->get();
+
+// Still recommended: map user choices to the columns they may see
+$column = ['name' => 'product_name', 'price' => 'product_price'][$request->sort] ?? 'product_name';
+$repository->query()->orderBy($column, $request->sortDirection)->get();
+```
+
+SQL expressions belong in the raw methods (`selectRaw()`, `whereRaw()`, `orderByRaw()`, `groupByRaw()`,
+`BulkUpsert::updateColumn()`). They insert SQL verbatim: never build that SQL from user input. See
+[UPGRADE.md](UPGRADE.md) for the accepted forms.
+
+Conditions are never dropped silently: input that `where()`/`orWhere()` cannot use throws, and `update()`/
+`delete()` refuse an empty `whereNotIn()` list (also inside `whereIn()`/`whereExists()` subqueries) and a
+`whereNotIn()`/`whereNotExists()` subquery that returns no row by construction. These checks catch the common ways a
+bad filter turns into a whole-table write; they do not make that impossible. A `null` value is a real NULL
+comparison (`where('id', '!=', null)->delete()` deletes every row with a non-NULL `id`), and a builder left
+without conditions, for example because a top-level `when()` did not apply, still writes every row: validate
+filter values before the write. `update()`/`delete()` also refuse joins, limit, offset, ordering, grouping, unions,
+distinct and column selections, which the statements would otherwise ignore. `whereRaw()`/`orWhereRaw()`
+conditions are parenthesized, so an `OR` inside them cannot escape the surrounding conditions. Subqueries
+without conditions are refused in writes where they would widen them, clauses inside a `where()` closure that it
+cannot carry throw, and a `null` value compiles to `IS NULL`/`IS NOT NULL` instead of comparing with an operator
+string.
+
+Identifier quoting relies on an ASCII-safe client character set. Connect with `charset=utf8mb4`; SwiftDb rejects
+`big5`, `cp932`, `gb18030`, `gbk` and `sjis` in every DSN `charset` key and in `Pdo\Mysql::ATTR_INIT_COMMAND`. Do not change the
+session character set later with raw SQL.
+
+#### 4. Query Logging
+
+`QueryLogger` replaces bound parameters with `[REDACTED]` by default, because they often hold passwords, tokens
+or personal data. Enable `logParameters: true` (or `database.log_query_parameters`) only in development.
+
+#### 5. Development Database
+
+The bundled `docker-compose.yml` uses throwaway credentials and publishes MySQL on `127.0.0.1` only. Do not reuse
+those credentials or expose that port elsewhere.
+
+#### 6. Connection Security
 
 ```php
 // ✅ GOOD: Use SSL for remote connections
@@ -85,7 +135,7 @@ $config = [
 ];
 ```
 
-#### 4. Principle of Least Privilege
+#### 7. Principle of Least Privilege
 
 ```sql
 -- Create a limited user for your application
@@ -100,6 +150,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON myapp.* TO 'app_user'@'%';
 SwiftDb includes several built-in security features:
 
 - **Parameterized Queries**: All queries use prepared statements
+- **Identifier Validation**: Identifiers are validated and quoted; operators, directions and join types are allowlisted
+- **Log Redaction**: Bound parameters are redacted in query logs unless explicitly enabled
 - **Type Casting**: Entity hydration includes type conversion
 - **Connection Isolation**: Master/slave separation for read/write operations
 - **Deadlock Protection**: Automatic retry prevents information leakage

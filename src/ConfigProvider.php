@@ -57,7 +57,7 @@ final class ConfigProvider
                         $logger = new NullLogger();
                     }
 
-                    return new QueryLogger($logger);
+                    return new QueryLogger($logger, self::logQueryParameters($container));
                 },
                 MappingCache::class => static function (ContainerInterface $container): MappingCache {
                     /** @var array<string, mixed> $config */
@@ -70,5 +70,20 @@ final class ConfigProvider
                 },
             ],
         ];
+    }
+
+    /**
+     * Read the opt-in for logging bound query parameters in clear text (config: database.log_query_parameters)
+     */
+    private static function logQueryParameters(ContainerInterface $container): bool
+    {
+        if (!$container->has('config')) {
+            return false;
+        }
+
+        $config = $container->get('config');
+        $dbConfig = is_array($config) ? ($config['database'] ?? null) : null;
+
+        return is_array($dbConfig) && ($dbConfig['log_query_parameters'] ?? false) === true;
     }
 }

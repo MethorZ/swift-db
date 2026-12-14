@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MethorZ\SwiftDb\Examples\Repository;
 
 use MethorZ\SwiftDb\Examples\Entity\Product;
+use MethorZ\SwiftDb\Query\JoinClause;
 use MethorZ\SwiftDb\Repository\AbstractRepository;
 
 /**
@@ -253,10 +254,11 @@ class ProductRepository extends AbstractRepository
                 'discount.discount_amount',
                 'discount.discount_percentage',
             ])
-            ->leftJoin('discount', function ($join) use ($today) {
+            ->leftJoin('discount', function (JoinClause $join) use ($today): void {
                 $join->on('product.product_id', 'discount.discount_product_id')
                      ->where('discount.discount_active', 1)
-                     ->whereRaw('? BETWEEN discount.discount_start AND discount.discount_end', [$today]);
+                     ->where('discount.discount_start', '<=', $today)
+                     ->where('discount.discount_end', '>=', $today);
             })
             ->where('product.product_active', 1)
             ->get();
@@ -384,7 +386,8 @@ class ProductRepository extends AbstractRepository
     public function countByCategory(): array
     {
         $rows = $this->query()
-            ->select(['product_category_id', 'COUNT(*) as count'])
+            ->select('product_category_id')
+            ->selectRaw('COUNT(*) AS count')
             ->where('product_active', 1)
             ->whereNotNull('product_category_id')
             ->groupBy('product_category_id')

@@ -7,6 +7,7 @@ namespace MethorZ\SwiftDb\Tests\Integration;
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Connection\ConnectionManager;
 use MethorZ\SwiftDb\Query\QueryLogger;
+use PDO;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -208,5 +209,74 @@ abstract class IntegrationTestCase extends TestCase
         $result = $stmt->fetchColumn();
 
         return is_numeric($result) ? (int) $result : 0;
+    }
+
+    /**
+     * Arm a MySQL event (its own session) that kills $sessionId as soon as that session waits in one of $states
+     *
+     * The kill lands at a point of the statement under test that the statement reached (for example 'User lock'
+     * after a write that precedes GET_LOCK()), never after a fixed delay. Returns once the event runs, so the
+     * statement under test can be sent right away. Without a matching state within 30 seconds the session is
+     * left alone and the test fails on the missing lost reply.
+     *
+     * @param non-empty-list<string> $states Processlist states, e.g. 'User lock' or 'User sleep'
+     */
+    protected function armKillWhenWaiting(PDO $admin, string $event, int $sessionId, array $states): void
+    {
+        $armed = $event . '_armed';
+        $waiting = sprintf(
+            'EXISTS (SELECT 1 FROM performance_schema.processlist WHERE ID = %d AND STATE IN (%s))',
+            $sessionId,
+            implode(', ', array_map(static fn (string $state): string => (string) $admin->quote($state), $states)),
+        );
+
+        $admin->exec(
+            'CREATE EVENT ' . $event . ' ON SCHEDULE AT CURRENT_TIMESTAMP ON COMPLETION NOT PRESERVE DO BEGIN '
+            . 'DECLARE polls INT DEFAULT 0; '
+            . 'DO GET_LOCK(' . $admin->quote($armed) . ', 0); '
+            . 'WHILE polls < 3000 AND NOT ' . $waiting . ' DO DO SLEEP(0.01); SET polls = polls + 1; END WHILE; '
+            . 'IF ' . $waiting . ' THEN KILL ' . $sessionId . '; END IF; '
+            . 'DO RELEASE_LOCK(' . $admin->quote($armed) . '); '
+            . 'END',
+        );
+
+        $this->awaitCondition(
+            $admin,
+            'SELECT IS_USED_LOCK(' . $admin->quote($armed) . ') IS NOT NULL',
+            'The kill event did not start (is event_scheduler ON?)',
+        );
+    }
+
+    /**
+     * Wait until a killed session has ended on the server, so its socket is closed before the next statement
+     */
+    protected function awaitSessionEnd(PDO $admin, int $sessionId): void
+    {
+        $this->awaitCondition(
+            $admin,
+            sprintf('SELECT COUNT(*) = 0 FROM performance_schema.processlist WHERE ID = %d', $sessionId),
+            sprintf('Session %d did not end after KILL', $sessionId),
+        );
+    }
+
+    /**
+     * Poll a boolean query until it is true; fail after 30 seconds
+     */
+    private function awaitCondition(PDO $admin, string $query, string $failure): void
+    {
+        $deadline = microtime(true) + 30;
+
+        do {
+            $stmt = $admin->query($query);
+            self::assertNotFalse($stmt);
+
+            if ((int) $stmt->fetchColumn() === 1) {
+                return;
+            }
+
+            usleep(10000);
+        } while (microtime(true) < $deadline);
+
+        self::fail($failure);
     }
 }
