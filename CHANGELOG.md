@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-15
+
+### Changed
+
+- Copyright holder in LICENSE is now MethorZ.
+
 ## [3.0.0] - 2026-12-15
 
 Major release: MySQL 8.0.19 or newer is required, and `BulkUpsert` uses a row alias, so custom expressions that read a column unqualified fail. See [UPGRADE.md](UPGRADE.md).
