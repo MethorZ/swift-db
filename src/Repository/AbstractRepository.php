@@ -10,6 +10,8 @@ use MethorZ\SwiftDb\Cache\IdentityMap;
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Connection\ConnectionErrors;
 use MethorZ\SwiftDb\Entity\EntityInterface;
+use MethorZ\SwiftDb\Exception\ConnectionException;
+use MethorZ\SwiftDb\Exception\DatabaseException;
 use MethorZ\SwiftDb\Exception\DeadlockException;
 use MethorZ\SwiftDb\Exception\DuplicateEntryException;
 use MethorZ\SwiftDb\Exception\EntityException;
@@ -354,7 +356,7 @@ abstract class AbstractRepository implements RepositoryInterface
 
         // Remove null primary key
         $pkColumn = $this->getPrimaryKeyColumn();
-        if (isset($data[$pkColumn]) && $data[$pkColumn] === null) {
+        if (array_key_exists($pkColumn, $data) && $data[$pkColumn] === null) {
             unset($data[$pkColumn]);
         }
 
@@ -371,15 +373,7 @@ abstract class AbstractRepository implements RepositoryInterface
             implode(', ', $placeholders),
         );
 
-        try {
-            $this->execute($sql, array_values($data));
-        } catch (PDOException $e) {
-            if (DuplicateEntryException::isDuplicateEntry($e)) {
-                throw DuplicateEntryException::fromPdoException($e, $sql, array_values($data));
-            }
-
-            throw $e;
-        }
+        $this->execute($sql, array_values($data));
 
         // Set the auto-generated ID
         $lastId = $this->connection->lastInsertId();
@@ -502,16 +496,30 @@ abstract class AbstractRepository implements RepositoryInterface
                 return $stmt->rowCount();
             });
         } catch (PDOException $e) {
-            if (DeadlockException::isDeadlock($e)) {
-                throw DeadlockException::fromPdoException($e, $sql, $params);
-            }
-
-            throw QueryException::executionFailed($sql, $params, $e->getMessage());
+            throw self::mapPdoException($e, $sql, $params);
         }
 
         $this->logger?->log($sql, $params, microtime(true) - $startTime);
 
         return $affected;
+    }
+
+    /**
+     * Name a server error by its exception type, keeping the PDOException as the previous exception
+     *
+     * @param array<mixed> $params
+     */
+    private static function mapPdoException(PDOException $e, string $sql, array $params): QueryException
+    {
+        if (DeadlockException::isDeadlock($e)) {
+            return DeadlockException::fromPdoException($e, $sql, $params);
+        }
+
+        if (DuplicateEntryException::isDuplicateEntry($e)) {
+            return DuplicateEntryException::fromPdoException($e, $sql, $params);
+        }
+
+        return QueryException::executionFailed($sql, $params, $e->getMessage(), $e);
     }
 
     /**
@@ -533,7 +541,7 @@ abstract class AbstractRepository implements RepositoryInterface
                 return $stmt->fetch(PDO::FETCH_ASSOC);
             });
         } catch (PDOException $e) {
-            throw QueryException::executionFailed($sql, $params, $e->getMessage());
+            throw self::mapPdoException($e, $sql, $params);
         }
 
         $this->logger?->log($sql, $params, microtime(true) - $startTime);
@@ -560,7 +568,7 @@ abstract class AbstractRepository implements RepositoryInterface
                 return $stmt->fetchAll(PDO::FETCH_ASSOC);
             });
         } catch (PDOException $e) {
-            throw QueryException::executionFailed($sql, $params, $e->getMessage());
+            throw self::mapPdoException($e, $sql, $params);
         }
 
         $this->logger?->log($sql, $params, microtime(true) - $startTime);
@@ -571,11 +579,13 @@ abstract class AbstractRepository implements RepositoryInterface
     /**
      * Execute with deadlock retry
      *
-     * Retries when the operation owns the whole transaction (no transaction open when it starts), e.g. a
-     * transaction() call or a single autocommit statement. Inside an open transaction a deadlock (or a lock wait
-     * timeout under innodb_rollback_on_timeout) has rolled the whole transaction back: repeating one statement would
-     * run it in autocommit, so the DeadlockException is rethrown and the connection refuses further statements until
-     * rollback(). A lock wait timeout that only rolled back the statement is still retried.
+     * Used by save(). Retries when the operation owns the whole transaction (no transaction open when it starts), e.g.
+     * a single autocommit statement, or a transaction() call that a subclass or caller wraps in it: transaction()
+     * itself does not retry, because it would repeat the callback's side effects. Inside an open transaction a
+     * deadlock (or a lock wait timeout under innodb_rollback_on_timeout) has rolled the whole transaction back:
+     * repeating one statement would run it in autocommit, so the DeadlockException is rethrown and the connection
+     * refuses further statements until rollback(). A lock wait timeout that only rolled back the statement is still
+     * retried.
      *
      * @template TResult
      *
@@ -722,14 +732,34 @@ abstract class AbstractRepository implements RepositoryInterface
     /**
      * Execute within a transaction
      *
+     * Commits when the callback returns and rolls back when it throws, rethrowing the callback's own exception: a
+     * rollback that has nothing left to do (the transaction already ended, for example through DDL that commits
+     * implicitly) never replaces it.
+     *
+     * Transactions do not nest: calling this while a transaction is open (begun by beginTransaction() or an outer
+     * transaction() call) throws DatabaseException before anything is sent, and the open transaction stays untouched.
+     * Run nested units of work in the outer callback directly. The callback is not retried on a deadlock; wrap the
+     * whole call in executeWithDeadlockRetry() for that.
+     *
      * @template TResult
      *
      * @param callable(): TResult $callback
      *
      * @return TResult
+     *
+     * @throws DatabaseException when a transaction is already open
+     * @throws \Throwable whatever the callback throws, unchanged
      */
     public function transaction(callable $callback): mixed
     {
+        // A lost transaction is not "open": beginTransaction() reports it with the more specific exception
+        if ($this->connection->inTransaction() && !$this->connection->isTransactionLost()) {
+            throw new DatabaseException(
+                'A transaction is already open: transaction() does not nest. '
+                . 'Run the work in the open transaction instead.',
+            );
+        }
+
         $this->beginTransaction();
 
         try {
@@ -738,9 +768,28 @@ abstract class AbstractRepository implements RepositoryInterface
 
             return $result;
         } catch (\Throwable $e) {
-            $this->rollback();
+            $this->rollbackAfterFailure();
 
             throw $e;
+        }
+    }
+
+    /**
+     * Roll back after a failed unit of work without hiding the failure
+     *
+     * Nothing is sent when no transaction is open any more. A rollback that fails itself (the session is gone, so the
+     * server has discarded the transaction) is dropped: the caller needs the error that made the work fail.
+     */
+    private function rollbackAfterFailure(): void
+    {
+        if (!$this->connection->inTransaction()) {
+            return;
+        }
+
+        try {
+            $this->connection->rollback();
+        } catch (PDOException | ConnectionException) {
+            // Deliberately dropped, see above
         }
     }
 

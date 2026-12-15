@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Tests\Integration\Repository;
 
+use MethorZ\SwiftDb\Exception\DatabaseException;
+use MethorZ\SwiftDb\Exception\DuplicateEntryException;
 use MethorZ\SwiftDb\Exception\EntityException;
 use MethorZ\SwiftDb\Tests\Integration\Entity\Product;
 use MethorZ\SwiftDb\Tests\Integration\IntegrationTestCase;
@@ -219,7 +221,7 @@ final class RepositoryIntegrationTest extends IntegrationTestCase
     public function testTransactionHelperRollbackOnException(): void
     {
         try {
-            $this->repository->transaction(function () {
+            $this->repository->transaction(function (): void {
                 $product = $this->repository->create();
                 $product->name = 'Exception Product';
                 $product->price = 75.00;
@@ -233,6 +235,70 @@ final class RepositoryIntegrationTest extends IntegrationTestCase
         }
 
         $this->assertRowNotExists('product', ['product_name' => 'Exception Product']);
+    }
+
+    public function testSavingADuplicateUniqueKeyThrowsDuplicateEntryException(): void
+    {
+        $this->seedProducts();
+        $product = $this->repository->create();
+        $product->name = 'Duplicate';
+        $product->uuid = '11111111-1111-1111-1111-111111111111';
+
+        try {
+            $this->repository->save($product);
+            $this->fail('The duplicate unique key must be refused');
+        } catch (DuplicateEntryException $e) {
+            $this->assertInstanceOf(\PDOException::class, $e->getPrevious());
+            $this->assertSame(1062, $e->getPrevious()->errorInfo[1] ?? null);
+            $this->assertStringStartsWith('INSERT INTO `product`', $e->getSql());
+        }
+
+        $this->assertFalse($product->isPersisted());
+        $this->assertSame(3, $this->getTableCount('product'));
+    }
+
+    public function testTransactionRethrowsTheOriginalExceptionWhenDdlEndedTheTransaction(): void
+    {
+        $table = 'swiftdb_ddl_probe';
+        $original = new \RuntimeException('failed after the DDL');
+        $pdo = $this->connection->getPdo();
+
+        $thrown = null;
+
+        try {
+            $this->repository->transaction(function () use ($table, $original): void {
+                $this->connection->getPdo()->exec('CREATE TABLE ' . $table . ' (id INT)');
+
+                throw $original;
+            });
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        } finally {
+            $pdo->exec('DROP TABLE IF EXISTS ' . $table);
+        }
+
+        $this->assertSame($original, $thrown, 'CREATE TABLE committed implicitly: ROLLBACK must not replace the error');
+        $this->assertFalse($this->connection->inTransaction());
+    }
+
+    public function testNestedTransactionIsRefusedAndTheOuterTransactionStaysOpen(): void
+    {
+        $this->repository->transaction(function (): void {
+            $product = $this->repository->create();
+            $product->name = 'Outer';
+            $this->repository->save($product);
+
+            try {
+                $this->repository->transaction(static fn (): int => 1);
+                $this->fail('A nested transaction() must be refused');
+            } catch (DatabaseException $e) {
+                $this->assertStringContainsString('does not nest', $e->getMessage());
+            }
+
+            $this->assertTrue($this->connection->inTransaction());
+        });
+
+        $this->assertRowExists('product', ['product_name' => 'Outer']);
     }
 
     public function testFindActiveProducts(): void

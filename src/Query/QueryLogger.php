@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Query;
 
+use InvalidArgumentException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
@@ -12,6 +13,9 @@ use Psr\Log\NullLogger;
  *
  * Bound parameter values often hold personal data or secrets (passwords, tokens), so they are replaced with
  * '[REDACTED]' unless $logParameters is enabled. Enable it only in development.
+ *
+ * The queries kept in memory (getQueries() and the statistics built on them) are limited to the newest $maxQueries,
+ * so a long-running worker does not grow without bound. Every query still reaches the PSR-3 logger.
  */
 final class QueryLogger
 {
@@ -20,17 +24,25 @@ final class QueryLogger
      */
     private array $queries = [];
 
+    public const int DEFAULT_MAX_QUERIES = 1000;
+
     private const REDACTED = '[REDACTED]';
 
     private bool $enabled = true;
 
     /**
      * @param bool $logParameters Log bound parameter values in clear text (default: redacted)
+     * @param int $maxQueries Number of newest queries kept in memory; 0 keeps none (the PSR-3 logger still gets all)
+     * @throws InvalidArgumentException When $maxQueries is negative
      */
     public function __construct(
         private readonly LoggerInterface $logger = new NullLogger(),
         private readonly bool $logParameters = false,
+        private readonly int $maxQueries = self::DEFAULT_MAX_QUERIES,
     ) {
+        if ($maxQueries < 0) {
+            throw new InvalidArgumentException('maxQueries must not be negative, got ' . $maxQueries . '.');
+        }
     }
 
     /**
@@ -72,12 +84,18 @@ final class QueryLogger
             $params = array_map(static fn (mixed $value): string => self::REDACTED, $params);
         }
 
-        $this->queries[] = [
-            'sql' => $sql,
-            'params' => $params,
-            'duration' => $duration,
-            'time' => microtime(true),
-        ];
+        if ($this->maxQueries > 0) {
+            $this->queries[] = [
+                'sql' => $sql,
+                'params' => $params,
+                'duration' => $duration,
+                'time' => microtime(true),
+            ];
+
+            if (count($this->queries) > $this->maxQueries) {
+                array_shift($this->queries);
+            }
+        }
 
         $this->logger->debug('Query executed', [
             'sql' => $sql,

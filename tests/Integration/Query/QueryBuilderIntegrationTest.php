@@ -468,12 +468,10 @@ final class QueryBuilderIntegrationTest extends IntegrationTestCase
     {
         $this->seedProducts();
 
-        $sortBy = null;
-
         $results = $this->builder
             ->table('product')
             ->when(
-                $sortBy === 'price',
+                false,
                 fn ($q) => $q->orderBy('product_price'),
                 fn ($q) => $q->orderBy('product_name'),
             )
@@ -692,6 +690,39 @@ final class QueryBuilderIntegrationTest extends IntegrationTestCase
             ->count();
 
         $this->assertEquals(3, $count);
+    }
+
+    public function testCountWithGroupByCountsTheGroups(): void
+    {
+        $this->seedProducts();
+
+        $query = $this->builder->table('product')->groupBy('product_category_id');
+
+        $this->assertSame(2, $query->count());
+    }
+
+    public function testCountWithUnionCountsTheCombinedRows(): void
+    {
+        $this->seedProducts();
+
+        $union = (new QueryBuilder($this->connection))->table('product')->where('product_category_id', 1);
+        $query = $this->builder->table('product')->where('product_category_id', 1)->unionAll($union);
+
+        $this->assertSame(4, $query->count());
+    }
+
+    public function testPaginateWithGroupByUsesTheGroupCountAsTotal(): void
+    {
+        $this->seedProducts();
+
+        $page = $this->builder
+            ->table('product')
+            ->select('product_category_id')
+            ->groupBy('product_category_id')
+            ->paginate(1, 1);
+
+        $this->assertSame(2, $page->total);
+        $this->assertCount(1, $page->items);
     }
 
     public function testCountWithWhere(): void

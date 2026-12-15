@@ -64,6 +64,80 @@ jobs:
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
+  integration:
+    name: Integration (PHP ${{ matrix.php }}, MySQL 8.4)
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4.28', '8.5.13', '8.6.0']
+
+    services:
+      mysql:
+        image: mysql:8.4
+        # Throwaway credentials of a database that lives for this job only and is reachable from the runner
+        # (loopback) only. They match docker-compose.yml.
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: methorz_test
+          MYSQL_USER: methorz
+          MYSQL_PASSWORD: methorz
+        ports:
+          - 127.0.0.1:3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -u root -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    env:
+      # An unreachable database fails the integration suite instead of skipping it (tests/Integration/DatabaseGuard.php)
+      CI: 'true'
+      DB_HOST: 127.0.0.1
+      DB_PORT: '3306'
+      DB_DATABASE: methorz_test
+      DB_USERNAME: methorz
+      DB_PASSWORD: methorz
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo, pdo_mysql, mbstring
+          coverage: none
+          tools: composer:2.11.4
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-integration-${{ matrix.php }}-${{ hashFiles('**/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-integration-${{ matrix.php }}-
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
+
+      - name: Load the test schema
+        # Same server defaults as docker-compose.yml, then the schema that docker/mysql/init.sql defines
+        run: |
+          mysql --protocol=tcp -h 127.0.0.1 -P 3306 -u root -proot \
+            -e "ALTER DATABASE methorz_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+          mysql --protocol=tcp -h 127.0.0.1 -P 3306 -u root -proot methorz_test < docker/mysql/init.sql
+
+      - name: Run integration and security tests
+        run: vendor/bin/phpunit --testsuite=integration --colors=always
+
   code-style:
     name: Code Style
     runs-on: ubuntu-latest

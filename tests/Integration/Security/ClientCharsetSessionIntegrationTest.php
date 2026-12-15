@@ -7,8 +7,7 @@ namespace MethorZ\SwiftDb\Tests\Integration\Security;
 use MethorZ\SwiftDb\Connection\Connection;
 use MethorZ\SwiftDb\Connection\ConnectionManager;
 use MethorZ\SwiftDb\Query\QueryBuilder;
-use PDO;
-use PDOException;
+use MethorZ\SwiftDb\Tests\Integration\DatabaseGuard;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -28,11 +27,7 @@ final class ClientCharsetSessionIntegrationTest extends TestCase
     {
         parent::setUp();
 
-        try {
-            new PDO($this->dsn(''), $this->username(), $this->password());
-        } catch (PDOException $e) {
-            $this->markTestSkipped('Database connection not available: ' . $e->getMessage());
-        }
+        DatabaseGuard::requireReachable();
     }
 
     /**

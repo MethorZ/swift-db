@@ -13,7 +13,7 @@ cd swift-db
 composer install
 
 # Start test database (optional, for integration tests)
-docker-compose up -d
+docker compose up -d
 
 # Run tests
 composer test
@@ -100,7 +100,7 @@ Requires a running MySQL database:
 
 ```bash
 # Start database
-docker-compose up -d
+docker compose up -d
 
 # Run integration tests
 vendor/bin/phpunit --testsuite=integration

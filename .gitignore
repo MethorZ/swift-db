@@ -10,3 +10,5 @@
 /docker/mysql/data/
 
 dev-local/
+.env
+.idea/

@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 2.x     | :white_check_mark: |
+| 3.x     | :white_check_mark: |
+| 2.x     | :x:                |
 | 1.x     | :x:                |
 
 ## Reporting a Vulnerability
@@ -96,7 +97,7 @@ SQL expressions belong in the raw methods (`selectRaw()`, `whereRaw()`, `orderBy
 [UPGRADE.md](UPGRADE.md) for the accepted forms.
 
 One exception has no `Raw` in its name: `BulkUpsert::onDuplicateKeyUpdate()` with string keys
-(`['stock' => 'stock + VALUES(stock)']`) inserts each value as a raw SQL expression. Never pass request data
+(`['stock' => 'product.stock + swiftdb_new.stock']`) inserts each value as a raw SQL expression. Never pass request data
 there. Only the list form (`['price', 'stock']`) quotes its entries as column names.
 
 Conditions are never dropped silently: input that `where()`/`orWhere()` cannot use throws, and `update()`/

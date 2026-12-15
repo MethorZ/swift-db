@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-15
+
+Major release: MySQL 8.0.19 or newer is required, and `BulkUpsert` uses a row alias, so custom expressions that read a column unqualified fail. See [UPGRADE.md](UPGRADE.md).
+
+### Fixed
+- **Duplicate entries**: `save()`, `insert()` and the repository's `execute()` raised a plain `QueryException` for MySQL error 1062 (a dead `catch` in `insert()` never ran). They now throw `DuplicateEntryException` (also for 1569 and 1586) and `DeadlockException` for deadlocks. `fetchOne()` and `fetchAll()` map the same way, so a deadlock in a read is retried like any other. The original `PDOException` is kept as `getPrevious()` (also from `QueryException::executionFailed()`).
+- **`transaction()`**: the rollback is skipped when the transaction already ended (for example through DDL that MySQL commits implicitly), and a failing rollback never replaces the callback's exception: the original exception is always rethrown. A nested call (a `transaction()` inside an open transaction) throws `DatabaseException` before anything is sent instead of failing in PDO or committing the outer work early; the open transaction stays untouched.
+- **`QueryBuilder::count()` with `groupBy()` or `union()`** returned the size of the first group; it now counts the rows of the grouped or combined query through a subquery. `count('col')` with `groupBy()`/`union()` throws `InvalidArgumentException`. `distinct()->count()` counts distinct rows. `paginate()` takes its total from `count()` and so counts groups; with `union()` it throws `InvalidArgumentException` instead of returning a wrong total.
+- `whereIn()`/`whereNotIn()` with a string-keyed array bound the values under the array's keys and failed; they now use the values only. `whereRaw('')`/`orWhereRaw('')` and `update([])` throw `InvalidArgumentException` instead of producing invalid or unrestricted SQL.
+- `BulkInsert` validates rows: a row whose column names differ from the first row's, an empty row, a list without column names and a row with more than 65535 columns throw `InvalidArgumentException` (before, columns were silently shifted or dropped). A value that cannot be JSON-encoded throws instead of being stored as `false`. A batch is flushed before it would pass MySQL's limit of 65535 placeholders per statement.
+- `AbstractRepository::insert()` removed the null primary key from the INSERT only when it was set; the check could never be true and is now `array_key_exists()`.
+
+### Changed
+- **BREAKING: MySQL 8.0.19 or newer is required** (documented minimum raised from 8.0): `BulkUpsert` writes `INSERT ... VALUES ... AS swiftdb_new ON DUPLICATE KEY UPDATE col = swiftdb_new.col` instead of the `VALUES(col)` function, which MySQL deprecated in 8.0.20 and may remove. `incrementOnDuplicate()` and the list form of `onDuplicateKeyUpdate()` are unchanged for callers; **custom expressions that read a column unqualified (`'stock + VALUES(stock)'`) now fail with MySQL error 1052 (ambiguous column), because the alias has the same column names**: write `` `table`.`stock` + `swiftdb_new`.`stock` `` (`BulkUpsert::ROW_ALIAS`); `VALUES(col)` itself still runs on 8.4 with a deprecation warning. See [UPGRADE.md](UPGRADE.md).
+- `QueryLogger` keeps only the newest 1000 queries in memory (constructor argument `maxQueries`, config `database.max_logged_queries`, `0` keeps none); every query still reaches the PSR-3 logger. A negative value throws `InvalidArgumentException`.
+- `docker-compose` (v1) is replaced by `docker compose` (v2) in the Makefile and CONTRIBUTING.md. Documentation and CI use MySQL 8.4, as `docker-compose.yml` already did.
+- `phpstan.neon`: the global `booleanAnd.alwaysFalse` and `identical.alwaysFalse` ignores are gone (the code and tests they hid are fixed), and the two remaining ignores are scoped to the one file each applies to, with the reason next to them.
+- The redundant `MethorZ\SwiftDb\Tests\Integration\` entry is removed from `autoload-dev` in `composer.json` (the `Tests\` prefix already maps `tests/Integration/`).
+
+### Added
+- CI job `integration`: runs the integration and security suites against a `mysql:8.4` service on PHP 8.4.28, 8.5.13 and 8.6.0. With `CI=true`, an unreachable database fails these tests instead of skipping them (`tests/Integration/DatabaseGuard.php`); locally they still skip. Action SHAs and `permissions: contents: read` are unchanged.
+
+### Documentation
+- README: new "Raw SQL sinks" section lists every method that inserts SQL verbatim (`selectRaw()`, `whereRaw()`/`orWhereRaw()`, `orderByRaw()`, `groupByRaw()`, `BulkUpsert::updateColumn()` and the string-keyed values of `BulkUpsert::onDuplicateKeyUpdate()`) and states that none may receive untrusted input.
+- README documents the `transaction()` rules (rethrow, no nesting, no retry), `count()`/`paginate()` with `groupBy()` and `union()`, `BulkInsert` row validation, the exception mapping, and that `QueryException::getParams()` holds the bound values in clear text (do not log them). The PHPStan badge says level 9, as configured.
+
 ## [2.0.1] - 2026-12-14
 
 ### Security

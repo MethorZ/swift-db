@@ -1,5 +1,41 @@
 # Upgrade Guide
 
+## 2.x to 3.0.0: MySQL 8.0.19 and the BulkUpsert row alias
+
+**MySQL 8.0.19 or newer is required** (the documented minimum was 8.0). `BulkUpsert` writes
+`INSERT ... VALUES ... AS swiftdb_new ON DUPLICATE KEY UPDATE col = swiftdb_new.col` instead of the `VALUES(col)`
+function, which MySQL deprecated in 8.0.20 and may remove. `incrementOnDuplicate()` and the list form of
+`onDuplicateKeyUpdate()` are unchanged for callers.
+
+**Custom expressions that read a column unqualified (`'stock + VALUES(stock)'`) now fail with MySQL error 1052
+(column ambiguous), because the alias has the same column names.** Qualify the current value with the table name and
+take the new one from the alias (`BulkUpsert::ROW_ALIAS`):
+
+```php
+// 2.x
+['stock' => 'stock + VALUES(stock)']
+
+// 3.0
+['stock' => '`product`.`stock` + `swiftdb_new`.`stock`']
+```
+
+`VALUES(col)` itself still runs on MySQL 8.4, with a deprecation warning.
+
+**What to do:**
+
+- Run MySQL 8.0.19 or newer (MySQL 8.0 reached end of life in April 2026: use 8.4 LTS).
+- Qualify the columns in every string-keyed `onDuplicateKeyUpdate()` entry and every `updateColumn()` expression that reads the current value of a column that is also inserted.
+
+### Other behaviour changes
+
+- `save()`, `insert()`, the repository's `execute()`, `fetchOne()` and `fetchAll()` throw `DuplicateEntryException` (MySQL errors 1062, 1569, 1586) and `DeadlockException` instead of a plain `QueryException`; both are subclasses of `QueryException`. The original `PDOException` is `getPrevious()`.
+- A nested `transaction()` call (inside an open transaction) throws `DatabaseException` before anything is sent.
+- `QueryBuilder::count()` with `groupBy()` or `union()` counts the rows of the grouped or combined query; `count('col')` with them throws `InvalidArgumentException`; `paginate()` with `union()` throws `InvalidArgumentException`.
+- `BulkInsert` throws `InvalidArgumentException` for rows whose column names differ from the first row's, empty rows, lists without column names and rows with more than 65535 columns. `whereRaw('')`, `orWhereRaw('')` and `update([])` throw `InvalidArgumentException`.
+- `QueryLogger` keeps only the newest 1000 queries in memory (constructor argument `maxQueries`, config `database.max_logged_queries`, `0` keeps none); every query still reaches the PSR-3 logger.
+
+The full list is in the [CHANGELOG](CHANGELOG.md).
+
 ## 2.0.0 to 2.0.1: session character set check
 
 Nothing changes for connections whose session runs in `utf8mb4`, `utf8mb3`/`utf8`, `latin1` or any other
@@ -194,8 +230,8 @@ compare SQL strings need new expectations.
 `BulkInsert`, `BulkUpsert` and `AbstractRepository` double embedded backticks in table and column names. Names
 that relied on unescaped backticks (for example a primary-key name containing SQL) no longer work.
 `BulkUpsert::updateColumn()` expressions and the values of `onDuplicateKeyUpdate()` entries with string keys
-(`['stock' => 'stock + VALUES(stock)']`) remain raw SQL by design: use constant expressions only, never request
-data.
+(`['stock' => 'product.stock + swiftdb_new.stock']`) remain raw SQL by design: use constant expressions only, never request
+data. Since 3.0.0 `BulkUpsert` writes a row alias instead of `VALUES(col)`: see "2.x to 3.0.0" above.
 
 ### Query logging
 

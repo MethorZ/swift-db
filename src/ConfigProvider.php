@@ -57,7 +57,11 @@ final class ConfigProvider
                         $logger = new NullLogger();
                     }
 
-                    return new QueryLogger($logger, self::logQueryParameters($container));
+                    return new QueryLogger(
+                        $logger,
+                        self::logQueryParameters($container),
+                        self::maxLoggedQueries($container),
+                    );
                 },
                 MappingCache::class => static function (ContainerInterface $container): MappingCache {
                     /** @var array<string, mixed> $config */
@@ -85,5 +89,23 @@ final class ConfigProvider
         $dbConfig = is_array($config) ? ($config['database'] ?? null) : null;
 
         return is_array($dbConfig) && ($dbConfig['log_query_parameters'] ?? false) === true;
+    }
+
+    /**
+     * Read the number of queries the QueryLogger keeps in memory (config: database.max_logged_queries)
+     *
+     * Anything but a non-negative integer leaves the default.
+     */
+    private static function maxLoggedQueries(ContainerInterface $container): int
+    {
+        if (!$container->has('config')) {
+            return QueryLogger::DEFAULT_MAX_QUERIES;
+        }
+
+        $config = $container->get('config');
+        $dbConfig = is_array($config) ? ($config['database'] ?? null) : null;
+        $max = is_array($dbConfig) ? ($dbConfig['max_logged_queries'] ?? null) : null;
+
+        return is_int($max) && $max >= 0 ? $max : QueryLogger::DEFAULT_MAX_QUERIES;
     }
 }

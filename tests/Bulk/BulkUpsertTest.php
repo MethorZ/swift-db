@@ -197,9 +197,9 @@ final class BulkUpsertTest extends TestCase
         $sql = new ReflectionMethod($bulk, 'buildSql')->invoke($bulk);
 
         $this->assertSame(
-            'INSERT INTO `product` (`product_id`, `product_stock`) VALUES (?, ?)'
-            . ' ON DUPLICATE KEY UPDATE `product_stock` = VALUES(`product_stock`),'
-            . ' `a``b` = VALUES(`a``b`), `c``d` = `c``d` + VALUES(`c``d`)',
+            'INSERT INTO `product` (`product_id`, `product_stock`) VALUES (?, ?) AS `swiftdb_new`'
+            . ' ON DUPLICATE KEY UPDATE `product_stock` = `swiftdb_new`.`product_stock`,'
+            . ' `a``b` = `swiftdb_new`.`a``b`, `c``d` = `product`.`c``d` + `swiftdb_new`.`c``d`',
             $sql,
         );
 

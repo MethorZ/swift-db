@@ -604,9 +604,12 @@ final class QueryBuilder
      * The SQL is inserted unchanged: pass values as bindings and never put untrusted input into $sql.
      *
      * @param array<mixed> $bindings
+     * @throws InvalidArgumentException When $sql is empty: it would leave a WHERE without a condition
      */
     public function whereRaw(string $sql, array $bindings = []): self
     {
+        self::assertRawCondition($sql);
+
         $this->wheres[] = [
             'type' => 'AND',
             'kind' => 'raw',
@@ -621,9 +624,12 @@ final class QueryBuilder
      * Add an OR raw WHERE clause
      *
      * @param array<mixed> $bindings
+     * @throws InvalidArgumentException When $sql is empty
      */
     public function orWhereRaw(string $sql, array $bindings = []): self
     {
+        self::assertRawCondition($sql);
+
         $this->wheres[] = [
             'type' => 'OR',
             'kind' => 'raw',
@@ -877,10 +883,21 @@ final class QueryBuilder
     /**
      * Paginate the results
      *
-     * Executes two queries: one for the total count and one for the items.
+     * Executes two queries: one for the total count and one for the items. With groupBy() the total is the number of
+     * groups.
+     *
+     * @throws InvalidArgumentException When the query has union() branches: their LIMIT and OFFSET would apply to the
+     *                                  first SELECT only, so a page of the combined result cannot be built
      */
     public function paginate(int $perPage = 15, int $page = 1): PaginatedResult
     {
+        if ($this->unions !== []) {
+            throw new InvalidArgumentException(
+                'paginate() does not support union(): LIMIT and OFFSET would apply to the first SELECT only. '
+                . 'Paginate each query, or fetch the combined result with get().',
+            );
+        }
+
         $page = max(1, $page);
         $perPage = max(1, $perPage);
 
@@ -916,22 +933,89 @@ final class QueryBuilder
     /**
      * Get the count of rows
      *
+     * With groupBy() or union() the rows of the query are counted, not the first group: the query runs as a
+     * subquery, ORDER BY, LIMIT and OFFSET left out. With distinct() the distinct rows are counted.
+     *
      * @param string $column *, table.* or a column reference
-     * @throws InvalidArgumentException When the column is not a valid reference
+     * @throws InvalidArgumentException When the column is not a valid reference, or a column other than * is
+     *                                  counted over groupBy() or union()
      * @throws DatabaseException When the query cannot be executed
      */
     public function count(string $column = '*'): int
     {
-        $expression = 'COUNT(' . Grammar::column($column, true) . ') AS aggregate';
+        $reference = Grammar::column($column, true);
+
+        if ($this->groupBy !== [] || $this->unions !== []) {
+            if ($column !== '*') {
+                throw new InvalidArgumentException(
+                    'count() of a column cannot be combined with groupBy() or union(): use count() to count the '
+                    . 'groups or rows, or wrap the query yourself.',
+                );
+            }
+
+            return $this->countSubquery();
+        }
+
+        if ($this->distinct) {
+            if ($column === '*') {
+                return $this->countSubquery();
+            }
+
+            return $this->countAggregate('COUNT(DISTINCT ' . $reference . ')');
+        }
+
+        return $this->countAggregate('COUNT(' . $reference . ')');
+    }
+
+    /**
+     * Count with an aggregate expression in place of the select list
+     */
+    private function countAggregate(string $aggregate): int
+    {
         $originalColumns = $this->columns;
-        $this->columns = [$expression];
+        $originalDistinct = $this->distinct;
+        $this->columns = [$aggregate . ' AS aggregate'];
+        $this->distinct = false;
 
         try {
             $result = $this->first();
         } finally {
             $this->columns = $originalColumns;
+            $this->distinct = $originalDistinct;
         }
 
+        return self::aggregateValue($result);
+    }
+
+    /**
+     * Count the rows of this query as a subquery, so GROUP BY, DISTINCT and UNION are counted as they select
+     *
+     * The select list is replaced by a constant where it cannot change the row count (GROUP BY alone), so duplicate
+     * column names of a join cannot break the derived table.
+     */
+    private function countSubquery(): int
+    {
+        $inner = $this->clone();
+        $inner->orderBy = [];
+        $inner->limitValue = null;
+        $inner->offsetValue = null;
+
+        if (!$inner->distinct && $inner->unions === []) {
+            $inner->columns = ['1'];
+            $inner->selectBindings = [];
+        }
+
+        $sql = 'SELECT COUNT(*) AS aggregate FROM (' . $inner->buildSelectSql() . ') AS count_source';
+        $result = $this->executeQuery($sql, $inner->bindings)->fetch(PDO::FETCH_ASSOC);
+
+        return self::aggregateValue(is_array($result) ? $result : null);
+    }
+
+    /**
+     * @param array<string, mixed>|null $result
+     */
+    private static function aggregateValue(?array $result): int
+    {
         $aggregate = $result['aggregate'] ?? 0;
 
         return is_numeric($aggregate) ? (int) $aggregate : 0;
@@ -957,11 +1041,16 @@ final class QueryBuilder
      * Execute an UPDATE query
      *
      * @param array<string, mixed> $values
-     * @throws InvalidArgumentException When a clause UPDATE cannot carry is set (join, limit, offset, order, group,
-     *                                  union, distinct, select) or a condition matches every row by construction
+     * @throws InvalidArgumentException When $values is empty, a clause UPDATE cannot carry is set (join, limit, offset,
+     *                                  order, group, union, distinct, select) or a condition matches every row by
+     *                                  construction
      */
     public function update(array $values): int
     {
+        if ($values === []) {
+            throw new InvalidArgumentException('update() needs at least one column to set.');
+        }
+
         $this->assertWriteReflectsQuery('UPDATE');
         $sql = $this->buildUpdateSql($values);
 
@@ -1054,6 +1143,16 @@ final class QueryBuilder
     // =========================================================================
     // PRIVATE METHODS
     // =========================================================================
+
+    /**
+     * Refuse a raw condition without SQL, which would leave a WHERE clause without a condition
+     */
+    private static function assertRawCondition(string $sql): void
+    {
+        if (trim($sql) === '') {
+            throw new InvalidArgumentException('A raw WHERE condition needs SQL, got an empty string.');
+        }
+    }
 
     /**
      * Add nested WHERE conditions
@@ -1432,16 +1531,26 @@ final class QueryBuilder
     {
         $sql = $this->buildSelectSql();
 
+        return $this->executeQuery($sql, $this->bindings);
+    }
+
+    /**
+     * Run a SELECT with its bindings and log it
+     *
+     * @param array<mixed> $bindings
+     */
+    private function executeQuery(string $sql, array $bindings): PDOStatement
+    {
         $startTime = microtime(true);
 
-        $stmt = $this->connection->executeWithoutReconnect(function () use ($sql): PDOStatement {
+        $stmt = $this->connection->executeWithoutReconnect(function () use ($sql, $bindings): PDOStatement {
             $stmt = $this->connection->getPdo()->prepare($sql);
-            $stmt->execute($this->bindings);
+            $stmt->execute($bindings);
 
             return $stmt;
         });
 
-        $this->logQuery($sql, $this->bindings, microtime(true) - $startTime);
+        $this->logQuery($sql, $bindings, microtime(true) - $startTime);
 
         return $stmt;
     }
@@ -1724,6 +1833,8 @@ final class QueryBuilder
             return $not ? '1 = 1' : '1 = 0';
         }
 
+        // Positional placeholders need a list: string keys would make PDO expect named parameters
+        $values = array_values($values);
         $placeholders = array_fill(0, count($values), '?');
         $this->bindings = array_merge($this->bindings, $values);
 

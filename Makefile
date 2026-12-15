@@ -17,23 +17,24 @@ help: ## Show this help
 
 ## Docker
 start: ## Start Docker containers
-	docker-compose up -d
+	docker compose up -d
 	@echo "Waiting for database to be ready..."
 	@sleep 5
 
 stop: ## Stop Docker containers
-	docker-compose down
+	docker compose down
 
 restart: stop start ## Restart Docker containers
 
 logs: ## View Docker logs
-	docker-compose logs -f
+	docker compose logs -f
 
 shell: ## Open PHP shell
-	docker-compose exec php bash
+	docker compose exec php bash
 
+# Throwaway test credentials of the loopback-only database in docker-compose.yml
 db-shell: ## Open MySQL shell
-	docker-compose exec database mysql -u methorz -pmethorz methorz_test
+	docker compose exec database mysql -u methorz -pmethorz methorz_test
 
 ## Testing
 test: test-unit test-integration ## Run all tests
@@ -59,6 +60,6 @@ quality: cs-fix cs-check analyze ## Run all quality checks
 
 ## Cleanup
 clean: stop ## Clean up Docker volumes and cache
-	docker-compose down -v
+	docker compose down -v
 	rm -rf .phpcs.cache .phpstan.cache .phpunit.cache
 

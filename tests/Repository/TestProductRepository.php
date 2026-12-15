@@ -47,4 +47,38 @@ final class TestProductRepository extends AbstractRepository
     {
         return $this->executeWithDeadlockRetry($operation);
     }
+
+    /**
+     * Expose execute() for testing
+     *
+     * @param array<mixed> $params
+     */
+    public function exposeExecute(string $sql, array $params = []): int
+    {
+        return $this->execute($sql, $params);
+    }
+
+    /**
+     * Expose fetchOne() for testing
+     *
+     * @param array<mixed> $params
+     *
+     * @return array<string, mixed>|null
+     */
+    public function exposeFetchOne(string $sql, array $params = []): ?array
+    {
+        return $this->fetchOne($sql, $params);
+    }
+
+    /**
+     * Expose fetchAll() for testing
+     *
+     * @param array<mixed> $params
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function exposeFetchAll(string $sql, array $params = []): array
+    {
+        return $this->fetchAll($sql, $params);
+    }
 }

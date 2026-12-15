@@ -212,6 +212,59 @@ final class QueryLoggerTest extends TestCase
         $this->assertSame([], $psrLogger->records[0]['context']['params']);
     }
 
+    public function testStoredQueriesAreCappedAndTheOldestAreDropped(): void
+    {
+        $logger = new QueryLogger(maxQueries: 3);
+
+        foreach (range(1, 5) as $i) {
+            $logger->log('SELECT ' . $i, [], 0.001 * $i);
+        }
+
+        $this->assertSame(3, $logger->getQueryCount());
+        $this->assertSame(['SELECT 3', 'SELECT 4', 'SELECT 5'], array_column($logger->getQueries(), 'sql'));
+    }
+
+    public function testCappedQueriesStillReachThePsrLogger(): void
+    {
+        $psrLogger = $this->createCapturingLogger();
+        $logger = new QueryLogger($psrLogger, maxQueries: 1);
+
+        $logger->log('SELECT 1', [], 0.001);
+        $logger->log('SELECT 2', [], 0.001);
+
+        $this->assertSame(1, $logger->getQueryCount());
+        $this->assertCount(2, $psrLogger->records);
+    }
+
+    public function testZeroMaxQueriesKeepsNothingInMemory(): void
+    {
+        $psrLogger = $this->createCapturingLogger();
+        $logger = new QueryLogger($psrLogger, maxQueries: 0);
+
+        $logger->log('SELECT 1', [], 0.001);
+
+        $this->assertSame([], $logger->getQueries());
+        $this->assertCount(1, $psrLogger->records);
+    }
+
+    public function testStoredQueriesAreCappedByDefault(): void
+    {
+        $logger = new QueryLogger();
+
+        foreach (range(1, QueryLogger::DEFAULT_MAX_QUERIES + 10) as $i) {
+            $logger->log('SELECT ' . $i, [], 0.0);
+        }
+
+        $this->assertSame(QueryLogger::DEFAULT_MAX_QUERIES, $logger->getQueryCount());
+    }
+
+    public function testNegativeMaxQueriesAreRefused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        new QueryLogger(maxQueries: -1);
+    }
+
     /**
      * @return AbstractLogger&object{records: list<array{level: mixed, message: string, context: array<mixed>}>}
      */

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MethorZ\SwiftDb\Tests\Integration\Bulk;
 
+use MethorZ\SwiftDb\Bulk\BulkUpsert;
 use MethorZ\SwiftDb\Tests\Integration\Entity\Product;
 use MethorZ\SwiftDb\Tests\Integration\IntegrationTestCase;
 use MethorZ\SwiftDb\Tests\Integration\Repository\ProductRepository;
@@ -167,6 +168,22 @@ final class BulkOperationsIntegrationTest extends IntegrationTestCase
         // Verify stock was incremented
         $updated = $this->repository->findOrFail(1);
         $this->assertEquals($originalStock + 10, $updated->stock);
+    }
+
+    public function testBulkUpsertCustomExpressionReadsTheNewRowThroughTheAlias(): void
+    {
+        $this->seedProducts();
+
+        $bulk = $this->repository->bulkUpsert()
+            ->updateColumn('product_stock', 'product.product_stock + ' . BulkUpsert::ROW_ALIAS . '.product_stock * 2');
+
+        $existing = $this->repository->findOrFail(1);
+        $originalStock = $existing->stock;
+        $existing->stock = 5;
+        $bulk->add($existing);
+        $bulk->flush();
+
+        $this->assertEquals($originalStock + 10, $this->repository->findOrFail(1)->stock);
     }
 
     /**

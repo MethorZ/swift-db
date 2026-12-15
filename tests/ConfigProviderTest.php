@@ -169,6 +169,28 @@ final class ConfigProviderTest extends TestCase
         $this->assertSame(['[REDACTED]'], $result->getQueries()[0]['params']);
     }
 
+    public function testQueryLoggerFactoryUsesTheConfiguredCap(): void
+    {
+        $result = $this->createQueryLoggerFromConfig(['database' => ['max_logged_queries' => 2]]);
+
+        foreach (['a', 'b', 'c'] as $sql) {
+            $result->log($sql, [], 0.001);
+        }
+
+        $this->assertSame(['b', 'c'], array_column($result->getQueries(), 'sql'));
+    }
+
+    public function testQueryLoggerFactoryIgnoresAnInvalidCap(): void
+    {
+        $result = $this->createQueryLoggerFromConfig(['database' => ['max_logged_queries' => 'many']]);
+
+        foreach (range(1, QueryLogger::DEFAULT_MAX_QUERIES + 1) as $i) {
+            $result->log('SELECT ' . $i, [], 0.0);
+        }
+
+        $this->assertSame(QueryLogger::DEFAULT_MAX_QUERIES, $result->getQueryCount());
+    }
+
     public function testMappingCacheFactoryCreatesInstanceWithCacheDir(): void
     {
         $configProvider = new ConfigProvider();

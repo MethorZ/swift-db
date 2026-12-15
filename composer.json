@@ -38,7 +38,6 @@
     "autoload-dev": {
         "psr-4": {
             "MethorZ\\SwiftDb\\Tests\\": "tests/",
-            "MethorZ\\SwiftDb\\Tests\\Integration\\": "tests/Integration/",
             "MethorZ\\SwiftDb\\Examples\\": "examples/"
         }
     },
@@ -56,7 +55,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "2.0-dev"
+            "dev-main": "3.0-dev"
         }
     }
 }

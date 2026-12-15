@@ -53,8 +53,10 @@ abstract class IntegrationTestCase extends TestCase
     {
         parent::setUp();
 
+        DatabaseGuard::requireReachable();
+
         if (self::$connectionManager === null || self::$queryLogger === null) {
-            $this->markTestSkipped('Database connection not available');
+            self::fail('The integration test base class was not initialised: setUpBeforeClass() did not run');
         }
 
         $this->connection = self::$connectionManager->getConnection();

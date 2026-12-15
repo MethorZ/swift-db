@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/methorz/swift-db/actions/workflows/ci.yml/badge.svg)](https://github.com/methorz/swift-db/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/methorz/swift-db/branch/main/graph/badge.svg)](https://codecov.io/gh/methorz/swift-db)
-[![PHPStan](https://img.shields.io/badge/PHPStan-level%20max-brightgreen.svg?style=flat)](https://phpstan.org/)
+[![PHPStan](https://img.shields.io/badge/PHPStan-level%209-brightgreen.svg?style=flat)](https://phpstan.org/)
 [![PHP Version](https://img.shields.io/badge/php-~8.4.28%20%7C%7C%20~8.5.13%20%7C%7C%20~8.6.0-blue)](https://www.php.net/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -51,6 +51,7 @@ return [
         'write_to' => 'default',   // Optional: route writes to master
         'cache_dir' => 'data/cache/database',  // Optional: for reflection cache
         'log_query_parameters' => false,  // Optional: QueryLogger records bound values (default: redacted)
+        'max_logged_queries' => 1000,     // Optional: queries the QueryLogger keeps in memory (default: 1000, 0 = none)
     ],
 ];
 ```
@@ -258,6 +259,15 @@ $repository->transaction(function () use ($repository, $product1, $product2) {
 });
 ```
 
+`transaction()` commits when the callback returns and rolls back when it throws. It always rethrows the callback's
+own exception: a rollback that has nothing left to do (the transaction already ended, for example through DDL such
+as `CREATE TABLE`, which MySQL commits implicitly) is skipped, and a rollback that fails never replaces it.
+
+Transactions do not nest. Calling `transaction()` while a transaction is open (from `beginTransaction()` or an
+outer `transaction()` callback) throws `DatabaseException` before anything is sent; the open transaction stays
+untouched. Do the nested work directly in the outer callback. `transaction()` does not retry on a deadlock, because
+it would repeat the callback's side effects; `save()` retries a deadlock when it runs outside a transaction.
+
 #### Connection loss inside a transaction
 
 The server rolls back an uncommitted transaction (and drops session state such as `GET_LOCK` locks) when its session ends. SwiftDb therefore never reconnects or repeats a statement inside a transaction, whether it was begun through `Connection`, directly on `getPdo()`, with `START TRANSACTION`, or implied by autocommit switched off:
@@ -375,6 +385,14 @@ make logs
 make db-shell
 ```
 
+The Makefile uses Docker Compose v2 (`docker compose`). The database credentials in `docker-compose.yml` are
+throwaway test credentials, and the port is published on `127.0.0.1` only.
+
+Without a database the integration suite skips locally. With `CI=true` in the environment it fails instead, so a
+pipeline can never pass without having run it. The GitHub Actions workflow runs it against a `mysql:8.4` service.
+Two cases in `DeadlockIntegrationTest` skip by design: each needs the opposite value of the server setting
+`innodb_rollback_on_timeout`, so one of the two always skips.
+
 ### Test Structure
 
 ```
@@ -482,13 +500,28 @@ validated and quoted; it can never change the structure of the statement.
   and undoes and refuses a switch to one of them (`ConnectionException`). With your own `PDO::ATTR_STATEMENT_CLASS`
   or `PDO::ATTR_PERSISTENT`, a prepared statement is checked before the next statement instead of when it
   executes (see [SECURITY.md](SECURITY.md)).
-- SQL expressions go through the explicit raw methods: `selectRaw()`, `whereRaw()`/`orWhereRaw()`, `orderByRaw()`
-  and `groupByRaw()`, plus `BulkUpsert::updateColumn()`. Their SQL is inserted verbatim: never put user input into
-  it, bind values with `?` instead.
-- Exception without `Raw` in its name: `BulkUpsert::onDuplicateKeyUpdate()` with string keys
-  (`['stock' => 'stock + VALUES(stock)']`) inserts each value as raw SQL. Never pass request data there.
+- SQL expressions go through the raw SQL sinks described [below](#raw-sql-sinks).
+- `whereIn()`/`whereNotIn()` take the values of an array and ignore its keys; `whereRaw('')`/`orWhereRaw('')` and
+  `update([])` throw `InvalidArgumentException` instead of building a broken or unrestricted statement.
 
 See [UPGRADE.md](UPGRADE.md) for migrating code that passed expressions to the identifier methods.
+
+#### Raw SQL sinks
+
+These methods insert SQL verbatim. **They must never receive untrusted input** (request data, user names, anything
+not written by the developer): the identifier checks above do not apply to them. Bind values with `?` instead.
+
+| Sink | Takes raw SQL |
+|------|---------------|
+| `QueryBuilder::selectRaw()` | The select expression |
+| `QueryBuilder::whereRaw()` / `orWhereRaw()` | The condition (bind values with `?`) |
+| `QueryBuilder::orderByRaw()` | The ORDER BY expression |
+| `QueryBuilder::groupByRaw()` | The GROUP BY expression |
+| `BulkUpsert::updateColumn()` | The update expression |
+| `BulkUpsert::onDuplicateKeyUpdate()` | The values of entries with string keys (`['stock' => '...']`); only the list form (`['price', 'stock']`) quotes its entries as column names |
+
+`BulkUpsert::incrementOnDuplicate()` and `touchUpdatedOnDuplicate()` quote the column name and build their own
+expression, so they are not sinks.
 
 #### Basic Methods
 
@@ -579,7 +612,7 @@ See [UPGRADE.md](UPGRADE.md) for migrating code that passed expressions to the i
 |--------|-------------|
 | `get(): array` | Get all rows |
 | `first(): ?array` | Get first row |
-| `count(): int` | COUNT query |
+| `count(): int` | COUNT query. With `groupBy()` or `union()` it counts the grouped rows (the number of groups) through a subquery; a column other than `*` throws there |
 | `exists(): bool` | Check existence |
 | `doesntExist(): bool` | Check non-existence |
 | `update(array $values): int` | UPDATE query (WHERE only: throws if joins, limit, order etc. are set) |
@@ -587,7 +620,7 @@ See [UPGRADE.md](UPGRADE.md) for migrating code that passed expressions to the i
 | `insert(array $values): bool` | INSERT query |
 | `toSql(): string` | Get SQL string |
 | `getBindings(): array` | Bindings of `toSql()` in placeholder order |
-| `paginate(int $perPage, int $page): PaginatedResult` | Paginate results |
+| `paginate(int $perPage, int $page): PaginatedResult` | Paginate results (total from `count()`, so `groupBy()` counts groups); throws `InvalidArgumentException` with `union()` |
 
 #### Query Builder Examples
 
@@ -791,11 +824,20 @@ High-performance multi-row INSERT.
 | `getTotalAffected(): int` | Get total rows affected |
 | `getPendingCount(): int` | Get pending (unflushed) row count |
 
-Batch size is set via the constructor (default: 1000). Auto-flushes when batch is full.
+Batch size is set via the constructor (default: 1000). Auto-flushes when batch is full, or earlier when the
+statement would pass MySQL's limit of 65535 placeholders per statement (a row of 70 columns flushes every 936 rows).
+
+Rows are validated when added: every row must have the same column names as the first row (`InvalidArgumentException`
+names the missing and unexpected columns), an empty row, a list without column names and a row with more than 65535
+columns are refused, and a value that cannot be encoded as JSON throws instead of being stored as `false`.
 
 ### BulkUpsert
 
 INSERT ... ON DUPLICATE KEY UPDATE (extends BulkInsert).
+
+The statement uses a row alias (MySQL 8.0.19+) instead of the function `VALUES(col)`, which MySQL deprecated in
+8.0.20: `INSERT ... VALUES ... AS swiftdb_new ON DUPLICATE KEY UPDATE col = swiftdb_new.col`. Custom expressions refer
+to the new row as `BulkUpsert::ROW_ALIAS` (for example `` `swiftdb_new`.`stock` ``). Where an expression reads the current value of a column that is also inserted, qualify it with the table name (`` `product`.`stock` + `swiftdb_new`.`stock` ``): unqualified it is ambiguous and MySQL refuses the statement. See [Raw SQL sinks](#raw-sql-sinks).
 
 | Method | Description |
 |--------|-------------|
@@ -864,6 +906,9 @@ Debug and monitor query execution.
 | `getSummary(): array` | Get statistics summary |
 | `clear(): void` | Clear logged queries |
 
+The queries kept in memory are capped at the newest `$maxQueries` (default `QueryLogger::DEFAULT_MAX_QUERIES`, 1000;
+`0` keeps none): a long-running worker does not grow without bound. Every query still reaches the PSR-3 logger.
+
 **Example:**
 
 ```php
@@ -876,6 +921,9 @@ $logger = new QueryLogger($psrLogger);
 // Opt in explicitly, for example in a development environment:
 $debugLogger = new QueryLogger($psrLogger, logParameters: true);
 // With ConfigProvider: 'database' => ['log_query_parameters' => true]
+
+// Keep only the newest 200 queries in memory (ConfigProvider: 'database' => ['max_logged_queries' => 200])
+$boundedLogger = new QueryLogger($psrLogger, maxQueries: 200);
 
 // Pass to repository/query builder
 $repository = new ProductRepository($connection, $logger);
@@ -933,17 +981,24 @@ $cache->clear();
 |-----------|-----------|-------------|
 | `DatabaseException` | 500 | Base exception |
 | `ConnectionException` | 500 | Connection failures |
-| `QueryException` | 500 | Query execution errors |
+| `QueryException` | 500 | Query execution errors; `getParams()` holds the raw bound values (see below) |
 | `EntityException` | 500 | Entity-related errors |
 | `DeadlockException` | 500 | MySQL deadlock detected |
-| `DuplicateEntryException` | 409 | Unique constraint violation |
+| `DuplicateEntryException` | 409 | Unique constraint violation (MySQL error 1062; also 1569 and 1586) |
 | `OptimisticLockException` | 409 | Version mismatch |
+
+`DuplicateEntryException` and `DeadlockException` are subclasses of `QueryException`. The repository maps MySQL errors
+in `save()`, `insert()`, `execute()`, `fetchOne()` and `fetchAll()` to the most specific exception and keeps the
+original `PDOException` as `getPrevious()`.
+
+`QueryException::getParams()` returns the bound values as they were sent, in clear text. Do not write them to logs or
+error responses; `QueryLogger` redacts them by default and records them only with `log_query_parameters`.
 
 ## Requirements
 
 - PHP 8.4 (>= 8.4.28), PHP 8.5 (>= 8.5.13) or PHP 8.6
 - PDO with MySQL driver
-- MySQL 8.0+ (MySQL 8.0 reached end of life in April 2026; use 8.4 LTS)
+- MySQL 8.0.19+ (the upsert row alias syntax needs it). MySQL 8.0 reached end of life in April 2026: use 8.4 LTS
 - Docker (for integration tests)
 
 ## Contributing

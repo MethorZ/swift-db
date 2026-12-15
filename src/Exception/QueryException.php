@@ -37,6 +37,11 @@ class QueryException extends DatabaseException
     }
 
     /**
+     * The values bound to the statement, as they were sent (clear text)
+     *
+     * They can hold passwords, tokens and personal data: do not write them to logs or error responses.
+     * QueryLogger redacts bound values by default for the same reason.
+     *
      * @return array<mixed>
      */
     public function getParams(): array
@@ -47,12 +52,18 @@ class QueryException extends DatabaseException
     /**
      * @param array<mixed> $params
      */
-    public static function executionFailed(string $sql, array $params, string $reason): self
-    {
+    public static function executionFailed(
+        string $sql,
+        array $params,
+        string $reason,
+        ?\Throwable $previous = null,
+    ): self {
         return new self(
             sprintf('Query execution failed: %s', $reason),
             $sql,
             $params,
+            0,
+            $previous,
         );
     }
 }
